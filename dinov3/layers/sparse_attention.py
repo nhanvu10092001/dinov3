@@ -26,7 +26,8 @@ from torch import Tensor, nn
 
 from dinov3.utils import cat_keep_shapes, uncat_with_shapes
 
-from .attention import SelfAttention
+from .attention import SelfAttention, rope_apply
+from .rope_position_encoding import RopePositionEmbedding
 
 GridSize = Tuple[int, int]
 
@@ -577,20 +578,71 @@ class LightningIndexer(nn.Module):
     Cheap token-level scorer (DeepSeek-V3.2 DSA style):
         I[i, j] = sum_h w[i, h] * ReLU(q^I[i, h] . k^I[j])
     q^I: (H_I x d_I) per query, k^I: d_I per key (shared across indexer heads), w: H_I per query.
+    Optionally applies DINOv3-style 2D RoPE (full or partial `rope_dim`) to q^I and k^I.
     """
 
-    def __init__(self, dim: int, n_heads: int = 2, head_dim: int = 16, device=None) -> None:
+    def __init__(
+        self,
+        dim: int,
+        n_heads: int = 2,
+        head_dim: int = 16,
+        device=None,
+        *,
+        use_rope: bool = False,
+        rope_dim: Optional[int] = None,
+        rope_base: float = 100.0,
+    ) -> None:
         super().__init__()
         self.n_heads = n_heads
         self.head_dim = head_dim
+        self.use_rope = use_rope
         self.wq = nn.Linear(dim, n_heads * head_dim, bias=False, device=device)
         self.wk = nn.Linear(dim, head_dim, bias=False, device=device)
         self.ww = nn.Linear(dim, n_heads, bias=False, device=device)
+        if use_rope:
+            rdim = head_dim if rope_dim is None else rope_dim
+            assert 0 < rdim <= head_dim and rdim % 4 == 0, f"Invalid indexer rope_dim={rdim} for head_dim={head_dim}"
+            self.rope_dim = rdim
+            self.rope_embed = RopePositionEmbedding(
+                embed_dim=rdim,
+                num_heads=1,
+                base=rope_base,
+                normalize_coords="separate",
+                dtype=torch.float32,
+                device=device,
+            )
+        else:
+            self.rope_dim = 0
+            self.rope_embed = None
 
-    def project(self, x: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+    def _apply_rope(self, q: Tensor, k: Tensor, grid: Optional[GridSize]) -> Tuple[Tensor, Tensor]:
+        if not self.use_rope:
+            return q, k
+        Np = q.shape[1]
+        if grid is None:
+            side = math.isqrt(Np)
+            assert side * side == Np, f"Cannot infer square grid from {Np} patches for indexer RoPE"
+            grid = (side, side)
+        sin, cos = self.rope_embed(H=grid[0], W=grid[1])  # (Np, rope_dim)
+        rdim = self.rope_dim
+        q_dtype, k_dtype = q.dtype, k.dtype
+        sin_q, cos_q = sin[None, :, None, :], cos[None, :, None, :]
+        sin_k, cos_k = sin[None, :, :], cos[None, :, :]
+        if rdim == self.head_dim:
+            q = rope_apply(q.to(sin.dtype), sin_q, cos_q).to(q_dtype)
+            k = rope_apply(k.to(sin.dtype), sin_k, cos_k).to(k_dtype)
+        else:
+            q_pe = rope_apply(q[..., :rdim].to(sin.dtype), sin_q, cos_q).to(q_dtype)
+            k_pe = rope_apply(k[..., :rdim].to(sin.dtype), sin_k, cos_k).to(k_dtype)
+            q = torch.cat([q_pe, q[..., rdim:]], dim=-1)
+            k = torch.cat([k_pe, k[..., rdim:]], dim=-1)
+        return q, k
+
+    def project(self, x: Tensor, grid: Optional[GridSize] = None) -> Tuple[Tensor, Tensor, Tensor]:
         B, N, _ = x.shape
         q = self.wq(x).view(B, N, self.n_heads, self.head_dim)  # (B,N,H_I,d_I)
         k = self.wk(x)  # (B,N,d_I)
+        q, k = self._apply_rope(q, k, grid)
         w = self.ww(x) * (self.n_heads**-0.5)  # (B,N,H_I)
         return q, k, w
 
@@ -609,9 +661,13 @@ class LightningIndexer(nn.Module):
         s = torch.einsum("bihd,bisd->bihs", q, k_sel).relu()  # (B,Nq,H_I,S)
         return (s * w.unsqueeze(-1)).sum(2)
 
-    def forward(self, x_q: Tensor, x_k: Tensor) -> Tensor:
-        q, _, w = self.project(x_q)
-        return self.scores(q, self.wk(x_k), w)  # (B,Nq,Nk)
+    def forward(self, x_q: Tensor, x_k: Tensor, grid: Optional[GridSize] = None) -> Tensor:
+        if x_q is x_k:
+            q, k, w = self.project(x_q, grid=grid)
+            return self.scores(q, k, w)
+        q, _, w = self.project(x_q, grid=grid)
+        _, k, _ = self.project(x_k, grid=grid)
+        return self.scores(q, k, w)  # (B,Nq,Nk)
 
 
 class LightningIndexerAttention(_SparseSelfAttentionBase):
@@ -650,6 +706,9 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         local_window: int = 3,
         indexer_heads: int = 2,
         indexer_dim: int = 16,
+        indexer_use_rope: bool = False,
+        indexer_rope_dim: Optional[int] = None,
+        indexer_rope_base: float = 100.0,
         indexer_loss_weight: float = 1.0,
         indexer_mode: str = "sparse",
         indexer_chunk_size: int = 1024,
@@ -665,7 +724,15 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         self.indexer_loss_weight = indexer_loss_weight
         self.indexer_mode = indexer_mode
         self.indexer_chunk_size = indexer_chunk_size
-        self.indexer = LightningIndexer(dim, n_heads=indexer_heads, head_dim=indexer_dim, device=device)
+        self.indexer = LightningIndexer(
+            dim,
+            n_heads=indexer_heads,
+            head_dim=indexer_dim,
+            device=device,
+            use_rope=indexer_use_rope,
+            rope_dim=indexer_rope_dim,
+            rope_base=indexer_rope_base,
+        )
         self.last_indexer_loss: Optional[Tensor] = None
         self.last_semantic_idx: Optional[Tensor] = None
 
@@ -678,9 +745,9 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         if not compiling:
             self.last_indexer_loss = loss.detach()
 
-    def _indexer_scores(self, x: Tensor, P: int) -> Tensor:
+    def _indexer_scores(self, x: Tensor, P: int, grid: Optional[GridSize] = None) -> Tensor:
         x_p = x[:, P:].detach()
-        return self.indexer(x_p, x_p)  # (B,Np,Np)
+        return self.indexer(x_p, x_p, grid=grid)  # (B,Np,Np)
 
     def _local_exclusion(self, grid: GridSize, device) -> Tensor:
         if self.local_window > 0:
@@ -704,7 +771,7 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         q_p, k_p, v_p = q[:, :, P:], k[:, :, P:], v[:, :, P:]
 
         excl = self._local_exclusion(grid, q.device)
-        qI, kI, wI = self.indexer.project(x[:, P:].detach())  # grad -> indexer only
+        qI, kI, wI = self.indexer.project(x[:, P:].detach(), grid=grid)  # grad -> indexer only
         k_eff = min(self.k_semantic, Np)
         with torch.no_grad():
             # all-pairs indexer scores, chunked over queries; never stored for backward
@@ -762,7 +829,7 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         out = F.scaled_dot_product_attention(q, k, v)
         if self._aux_enabled():
             excl = self._local_exclusion(grid, q.device)
-            I = self._indexer_scores(x, P)
+            I = self._indexer_scores(x, P, grid=grid)
             with torch.no_grad():
                 q_p, k_p = q[:, :, P:], k[:, :, P:]
                 logits = ((q_p @ k_p.transpose(-1, -2)) * self.scale).float()
@@ -832,6 +899,9 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
         local_window: int = 3,
         indexer_heads: int = 2,
         indexer_dim: int = 16,
+        indexer_use_rope: bool = False,
+        indexer_rope_dim: Optional[int] = None,
+        indexer_rope_base: float = 100.0,
         indexer_loss_weight: float = 1.0,
         indexer_mode: str = "sparse",
     ) -> None:
@@ -850,6 +920,9 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
             local_window=local_window,
             indexer_heads=indexer_heads,
             indexer_dim=indexer_dim,
+            indexer_use_rope=indexer_use_rope,
+            indexer_rope_dim=indexer_rope_dim,
+            indexer_rope_base=indexer_rope_base,
             indexer_loss_weight=indexer_loss_weight,
             indexer_mode=indexer_mode,
         )
@@ -919,7 +992,7 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
         R = Rh * Rw
 
         q_p, k_p, v_p = q[:, :, P:], k[:, :, P:], v[:, :, P:]
-        qI, kI, wI = self.indexer.project(x[:, P:].detach())  # grad -> indexer only
+        qI, kI, wI = self.indexer.project(x[:, P:].detach(), grid=grid)  # grad -> indexer only
 
         with torch.no_grad():
             # ---- Level 1: 2D region routing -> candidate pool (B, Np, M) in O(R^2)

@@ -143,6 +143,32 @@ def test_hierarchical_tiny_grid_all_local_no_nan():
     assert torch.isfinite(x.grad).all()
 
 
+@pytest.mark.parametrize("cls", [LightningIndexerAttention, HierarchicalIndexerAttention])
+@pytest.mark.parametrize("rope_dim", [None, 8])
+def test_indexer_with_dinov3_rope(cls, rope_dim):
+    grid = (7, 5)
+    m = _make(
+        cls,
+        P=5,
+        k_semantic=8,
+        local_window=3,
+        indexer_heads=2,
+        indexer_dim=16,
+        indexer_use_rope=True,
+        indexer_rope_dim=rope_dim,
+        indexer_rope_base=100.0,
+    ).train()
+    x = torch.randn(2, 5 + 35, DIM, requires_grad=True)
+    rope = _rope(*grid)
+    for mode in ("dense_distill", "sparse"):
+        m.indexer_mode = mode
+        m.zero_grad()
+        y = m(x, rope=rope, grid_size=grid)
+        assert y.shape == x.shape and torch.isfinite(y).all()
+        y.sum().backward()
+        assert m.indexer.wq.weight.grad is not None and m.indexer.wq.weight.grad.abs().sum() > 0
+
+
 def test_s3_dense_mode_equals_dense():
     m = _make(SpatialSemanticAttention, P=1, sparse_mode="dense")
     x = torch.randn(2, 1 + 36, DIM)

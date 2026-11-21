@@ -194,7 +194,7 @@ def evaluate_indexer(
                 target = dense_logits.softmax(-1).mean(1)  # (B, Np, Np)
 
                 # Full KL of indexer
-                I_full = attn_mod._indexer_scores(x_norm, P).float().masked_fill(excl, float("-inf"))
+                I_full = attn_mod._indexer_scores(x_norm, P, grid=grid).float().masked_fill(excl, float("-inf"))
                 kl = attn_mod._kl(target, I_full, ~excl.expand_as(target)).item()
                 kls_by_block.setdefault(li, []).append(kl)
 
@@ -238,6 +238,9 @@ def main():
     parser.add_argument("--local-window", type=int, default=3)
     parser.add_argument("--indexer-heads", type=int, default=2)
     parser.add_argument("--indexer-dim", type=int, default=16)
+    parser.add_argument("--indexer-use-rope", action="store_true", help="Enable DINOv3 2D RoPE inside LightningIndexer")
+    parser.add_argument("--indexer-rope-dim", type=int, default=None, help="Partial RoPE dim inside indexer (default: full indexer_dim)")
+    parser.add_argument("--indexer-rope-base", type=float, default=100.0)
     parser.add_argument("--steps", type=int, default=1000)
     parser.add_argument("--warmup-steps", type=int, default=50)
     parser.add_argument("--batch-size", type=int, default=32)
@@ -298,6 +301,9 @@ def main():
         local_window=args.local_window,
         indexer_heads=args.indexer_heads,
         indexer_dim=args.indexer_dim,
+        indexer_use_rope=args.indexer_use_rope,
+        indexer_rope_dim=args.indexer_rope_dim,
+        indexer_rope_base=args.indexer_rope_base,
         indexer_loss_weight=1.0,
     )
     if args.attn_type == "hierarchical_indexer":
@@ -386,7 +392,11 @@ def main():
     )
 
     os.makedirs(args.output_dir, exist_ok=True)
-    ckpt_name = f"dinov3_vits16_{args.attn_type}_warmup.pth"
+    rope_tag = ""
+    if args.indexer_use_rope:
+        rdim = args.indexer_dim if args.indexer_rope_dim is None else args.indexer_rope_dim
+        rope_tag = f"_rope{rdim}"
+    ckpt_name = f"dinov3_vits16_{args.attn_type}{rope_tag}_warmup.pth"
     ckpt_path = os.path.join(args.output_dir, ckpt_name)
     indexer_sd = {k: v.cpu() for k, v in model.state_dict().items() if ".indexer." in k}
     torch.save(
@@ -401,7 +411,7 @@ def main():
         },
         ckpt_path,
     )
-    metrics_path = os.path.join(args.output_dir, f"dinov3_vits16_{args.attn_type}_warmup_metrics.json")
+    metrics_path = os.path.join(args.output_dir, f"dinov3_vits16_{args.attn_type}{rope_tag}_warmup_metrics.json")
     with open(metrics_path, "w") as f:
         json.dump({"args": vars(args), "before": before_metrics, "after": after_metrics}, f, indent=2)
     print(f"[Saved] checkpoint -> {ckpt_path}", flush=True)
