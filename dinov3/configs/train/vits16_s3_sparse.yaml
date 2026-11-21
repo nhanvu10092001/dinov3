@@ -1,0 +1,19 @@
+# ViT-S/16 + S^3 Spatial-Semantic Sparse Attention ported from DINOv1 (dinov3/layers/sparse_attention.py).
+# Merged on top of dinov3/configs/ssl_default_config.yaml - only overrides are listed here.
+# Note: S^3 still computes the N x N scores (no grad) to pick the semantic top-K.
+student:
+  arch: vit_small
+  patch_size: 16
+  n_storage_tokens: 4
+  drop_path_rate: 0.1
+  layerscale: 1.0e-05
+  attn_type: s3
+  attn_kwargs:
+    sparse_mode: sparse     # dense | local_only | semantic_only | sparse
+    k_local_window: 3
+    k_semantic: 16
+    cls_full_attn: true
+  sparse_layers: null
+crops:
+  global_crops_size: 224
+  local_crops_size: 96

@@ -123,12 +123,16 @@ class SelfAttentionBlock(nn.Module):
 
         return x_ffn
 
-    def _forward_list(self, x_list: List[Tensor], rope_list=None) -> List[Tensor]:
+    def _forward_list(self, x_list: List[Tensor], rope_list=None, grid_size_list=None) -> List[Tensor]:
         """
         This list operator concatenates the tokens from the list of inputs together to save
         on the elementwise operations. Torch-compile memory-planning allows hiding the overhead
         related to concat ops.
+        `grid_size_list` holds the (H, W) patch grid of each input; it is only consumed by sparse
+        attention variants (dinov3.layers.sparse_attention) and ignored by dense SelfAttention.
         """
+        if grid_size_list is None:
+            grid_size_list = [None for _ in x_list]
         b_list = [x.shape[0] for x in x_list]
         sample_subset_sizes = [max(int(b * (1 - self.sample_drop_ratio)), 1) for b in b_list]
         residual_scale_factors = [b / sample_subset_size for b, sample_subset_size in zip(b_list, sample_subset_sizes)]
@@ -149,7 +153,9 @@ class SelfAttentionBlock(nn.Module):
 
             flattened, shapes, num_tokens = cat_keep_shapes(x_subset_1_list)
             norm1 = uncat_with_shapes(self.norm1(flattened), shapes, num_tokens)
-            residual_1_list = self.attn.forward_list(norm1, rope_list=rope_subset_list)
+            residual_1_list = self.attn.forward_list(
+                norm1, rope_list=rope_subset_list, grid_size_list=grid_size_list
+            )
 
             x_attn_list = [
                 torch.index_add(
@@ -189,25 +195,27 @@ class SelfAttentionBlock(nn.Module):
             ]
         else:
             x_out = []
-            for x, rope in zip(x_list, rope_list):
-                x_attn = x + self.ls1(self.attn(self.norm1(x), rope=rope))
+            for x, rope, grid_size in zip(x_list, rope_list, grid_size_list):
+                x_attn = x + self.ls1(self.attn(self.norm1(x), rope=rope, grid_size=grid_size))
                 x_ffn = x_attn + self.ls2(self.mlp(self.norm2(x_attn)))
                 x_out.append(x_ffn)
             x_ffn = x_out
 
         return x_ffn
 
-    def forward(self, x_or_x_list, rope_or_rope_list=None) -> List[Tensor]:
+    def forward(self, x_or_x_list, rope_or_rope_list=None, grid_size_or_list=None) -> List[Tensor]:
         if isinstance(x_or_x_list, Tensor):
             # for reference:
             # return self._forward(x_or_x_list, rope=rope_or_rope_list)
             # in order to match implementations we call the list op:
-            return self._forward_list([x_or_x_list], rope_list=[rope_or_rope_list])[0]
+            return self._forward_list(
+                [x_or_x_list], rope_list=[rope_or_rope_list], grid_size_list=[grid_size_or_list]
+            )[0]
         elif isinstance(x_or_x_list, list):
             if rope_or_rope_list is None:
                 rope_or_rope_list = [None for x in x_or_x_list]
             # return [self._forward(x, rope=rope) for x, rope in zip(x_or_x_list, rope_or_rope_list)]
-            return self._forward_list(x_or_x_list, rope_list=rope_or_rope_list)
+            return self._forward_list(x_or_x_list, rope_list=rope_or_rope_list, grid_size_list=grid_size_or_list)
         else:
             raise AssertionError
 

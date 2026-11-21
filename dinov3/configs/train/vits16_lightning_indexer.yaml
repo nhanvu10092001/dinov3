@@ -1,0 +1,26 @@
+# ViT-S/16 + Method B: lightning-indexer sparse attention (dinov3/layers/sparse_attention.py).
+# Merged on top of dinov3/configs/ssl_default_config.yaml - only overrides are listed here.
+#
+# Per patch query, keys = prefix (CLS + 4 storage) + 3x3 local window + top-16 tokens chosen by a
+# tiny indexer (2 heads x 16 dims on the detached block input). The indexer is trained by an
+# auxiliary KL loss injected in backward (no training-loop change):
+#   iterations [0, indexer_warmup_iters): dense attention, indexer distilled from the dense map
+#   iterations [indexer_warmup_iters, ...): sparse attention, KL on the selected keys only
+student:
+  arch: vit_small
+  patch_size: 16
+  n_storage_tokens: 4
+  drop_path_rate: 0.1
+  layerscale: 1.0e-05
+  attn_type: lightning_indexer
+  attn_kwargs:
+    k_semantic: 16
+    local_window: 3
+    indexer_heads: 2
+    indexer_dim: 16
+    indexer_loss_weight: 1.0
+  sparse_layers: null
+  indexer_warmup_iters: 5000
+crops:
+  global_crops_size: 224
+  local_crops_size: 96

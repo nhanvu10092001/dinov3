@@ -27,6 +27,7 @@ from dinov3.checkpointer import (
     save_checkpoint,
 )
 from dinov3.configs import setup_config, setup_job, setup_multidistillation
+from dinov3.layers.sparse_attention import collect_indexer_losses, set_indexer_mode
 from dinov3.data import (
     MaskingGenerator,
     SamplerType,
@@ -480,9 +481,19 @@ def do_train(cfg, model, resume=False):
         last_layer_lr = last_layer_lr_schedule[it]
         apply_optim_scheduler(optimizer, lr, wd, last_layer_lr)
 
+        # Lightning-indexer schedule: dense attention + indexer distillation during warm-up, then sparse
+        indexer_warmup_iters = int(cfg.student.get("indexer_warmup_iters", 0) or 0)
+        if indexer_warmup_iters > 0 and it in (start_iter, indexer_warmup_iters):
+            indexer_mode = "dense_distill" if it < indexer_warmup_iters else "sparse"
+            logger.info(f"Setting lightning-indexer mode to '{indexer_mode}' at iteration {it}")
+            set_indexer_mode(model, indexer_mode)
+
         # Forward backward
         optimizer.zero_grad(set_to_none=True)
         total_loss, metrics_dict = model.forward_backward(data, teacher_temp=teacher_temp, iteration=it)
+        indexer_losses = collect_indexer_losses(student)
+        if indexer_losses:
+            metrics_dict["indexer_kl"] = sum(indexer_losses.values()) / len(indexer_losses)
 
         # Gradient clipping
         if cfg.optim.clip_grad:

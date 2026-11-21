@@ -32,6 +32,26 @@ def init_fp8(model: nn.Module, args) -> nn.Module:
     return convert_linears_to_fp8(model, filter=args.fp8_filter)
 
 
+def _to_plain(value):
+    """OmegaConf containers -> plain python (dict / list); other values unchanged."""
+    try:
+        from omegaconf import OmegaConf
+
+        if OmegaConf.is_config(value):
+            return OmegaConf.to_container(value, resolve=True)
+    except ImportError:
+        pass
+    return value
+
+
+def _sparse_attention_kwargs(args) -> dict:
+    """Reads the optional sparse attention settings of `cfg.student` (defaults = dense DINOv3)."""
+    attn_type = getattr(args, "attn_type", None) or "dense"
+    attn_kwargs = _to_plain(getattr(args, "attn_kwargs", None)) or {}
+    sparse_layers = _to_plain(getattr(args, "sparse_layers", None))
+    return dict(attn_type=attn_type, attn_kwargs=dict(attn_kwargs), sparse_layers=sparse_layers)
+
+
 def build_model(args, only_teacher=False, img_size=224, device=None):
     if "vit" in args.arch:
         vit_kwargs = dict(
@@ -54,6 +74,7 @@ def build_model(args, only_teacher=False, img_size=224, device=None):
             mask_k_bias=args.mask_k_bias,
             untie_cls_and_patch_norms=args.untie_cls_and_patch_norms,
             untie_global_and_local_cls_norm=args.untie_global_and_local_cls_norm,
+            **_sparse_attention_kwargs(args),
             device=device,
         )
         teacher = vits.__dict__[args.arch](**vit_kwargs)

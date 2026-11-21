@@ -1,0 +1,21 @@
+# ViT-S/16 + Method A: region routing sparse attention (dinov3/layers/sparse_attention.py).
+# Merged on top of dinov3/configs/ssl_default_config.yaml - only overrides are listed here.
+#
+# Per patch query, keys = prefix (CLS + 4 storage) + 3x3 local window + all tokens of the
+# top-4 routed 2x2 regions (16 keys)  ->  ~30 keys instead of 201, no N x N score matrix.
+student:
+  arch: vit_small
+  patch_size: 16
+  n_storage_tokens: 4
+  drop_path_rate: 0.1
+  layerscale: 1.0e-05
+  attn_type: region_routing
+  attn_kwargs:
+    region_size: 2          # r: regions are r x r patches
+    topk_regions: 4         # k regions routed per region
+    local_window: 3         # 0 disables the local window branch
+    exclude_local_regions: true
+  sparse_layers: null       # e.g. [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] to keep the last 2 blocks dense
+crops:
+  global_crops_size: 224
+  local_crops_size: 96

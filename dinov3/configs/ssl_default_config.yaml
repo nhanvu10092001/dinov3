@@ -110,6 +110,12 @@ student:
   pos_embed_rope_dtype: bf16
   fp8_enabled: False  # Convert Linear layers to operate in fp8 precision
   fp8_filter: "blocks"  # Regex that must appear in module path; empty means everything
+  # Sparse attention (dinov3/layers/sparse_attention.py). "dense" = original DINOv3 SelfAttention.
+  # attn_type: dense | s3 | multiscale_window | region_routing | lightning_indexer | hierarchical_indexer
+  attn_type: dense
+  attn_kwargs: null  # (dict) extra kwargs of the attention class, e.g. {region_size: 2, topk_regions: 4}
+  sparse_layers: null  # (list[int]) blocks using attn_type (negative indices allowed); null = all blocks
+  indexer_warmup_iters: 0  # (int) lightning_indexer / hierarchical_indexer: iterations of dense attention + indexer distillation before going sparse
 teacher:
   momentum_teacher: 0.992
   final_momentum_teacher: 1

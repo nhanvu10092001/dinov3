@@ -11,3 +11,12 @@ from .layer_scale import LayerScale
 from .patch_embed import PatchEmbed
 from .rms_norm import RMSNorm
 from .rope_position_encoding import RopePositionEmbedding
+from .sparse_attention import (
+    HierarchicalIndexerAttention,
+    LightningIndexer,
+    LightningIndexerAttention,
+    MultiScale2DWindowAttention,
+    RegionRoutingAttention,
+    SpatialSemanticAttention,
+    get_attention_class,
+)

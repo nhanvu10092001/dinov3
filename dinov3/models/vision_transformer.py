@@ -12,6 +12,8 @@ import torch.nn.init
 from torch import Tensor, nn
 
 from dinov3.layers import LayerScale, Mlp, PatchEmbed, RMSNorm, RopePositionEmbedding, SelfAttentionBlock, SwiGLUFFN
+from dinov3.layers.attention import SelfAttention
+from dinov3.layers.sparse_attention import get_attention_class
 from dinov3.utils import named_apply
 
 logger = logging.getLogger("dinov3")
@@ -86,6 +88,9 @@ class DinoVisionTransformer(nn.Module):
         mask_k_bias: bool = False,
         untie_cls_and_patch_norms: bool = False,
         untie_global_and_local_cls_norm: bool = False,
+        attn_type: str = "dense",
+        attn_kwargs: Optional[Dict[str, Any]] = None,
+        sparse_layers: Optional[Sequence[int]] = None,
         device: Any | None = None,
         **ignored_kwargs,
     ):
@@ -137,6 +142,22 @@ class DinoVisionTransformer(nn.Module):
         logger.info(f"using {ffn_layer} layer as FFN")
         ffn_layer_cls = ffn_layer_dict[ffn_layer]
         ffn_ratio_sequence = [ffn_ratio] * depth
+
+        # Attention type per block (dense SelfAttention or a sparse variant, see dinov3.layers.sparse_attention)
+        self.attn_type = attn_type
+        attn_kwargs = dict(attn_kwargs or {})
+        if sparse_layers is None:
+            sparse_layer_set = set(range(depth))
+        else:
+            sparse_layer_set = {int(i) % depth for i in sparse_layers}
+        self.sparse_layers = sorted(sparse_layer_set) if attn_type != "dense" else []
+        if attn_type == "dense":
+            sparse_attn_class = SelfAttention
+        else:
+            sparse_attn_class = partial(
+                get_attention_class(attn_type), num_prefix_tokens=1 + n_storage_tokens, **attn_kwargs
+            )
+            logger.info(f"using {attn_type} attention in blocks {self.sparse_layers} with {attn_kwargs}")
         blocks_list = [
             SelfAttentionBlock(
                 dim=embed_dim,
@@ -151,6 +172,7 @@ class DinoVisionTransformer(nn.Module):
                 ffn_layer=ffn_layer_cls,
                 init_values=layerscale_init,
                 mask_k_bias=mask_k_bias,
+                attn_class=sparse_attn_class if i in sparse_layer_set else SelfAttention,
                 device=device,
             )
             for i in range(depth)
@@ -231,7 +253,7 @@ class DinoVisionTransformer(nn.Module):
                 rope_sincos = [self.rope_embed(H=H, W=W) for H, W in rope]
             else:
                 rope_sincos = [None for r in rope]
-            x = blk(x, rope_sincos)
+            x = blk(x, rope_sincos, rope)  # rope holds the (H, W) patch grid of each input
         all_x = x
         output = []
         for idx, (x, masks) in enumerate(zip(all_x, masks_list)):
@@ -276,7 +298,7 @@ class DinoVisionTransformer(nn.Module):
                 rope_sincos = self.rope_embed(H=H, W=W)
             else:
                 rope_sincos = None
-            x = blk(x, rope_sincos)
+            x = blk(x, rope_sincos, (H, W))
             if i in blocks_to_take:
                 output.append(x)
         assert len(output) == len(blocks_to_take), f"only {len(output)} / {len(blocks_to_take)} blocks found"

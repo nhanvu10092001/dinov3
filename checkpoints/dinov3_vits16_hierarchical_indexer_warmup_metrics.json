@@ -1,0 +1,31 @@
+{
+  "args": {
+    "data_dir": "/Users/si/Documents/Study/DINOv3/data/imagenet100/data",
+    "output_dir": "/Users/si/Documents/Study/DINOv3/checkpoints",
+    "attn_type": "hierarchical_indexer",
+    "region_size": 2,
+    "topk_regions": 8,
+    "k_semantic": 16,
+    "local_window": 3,
+    "indexer_heads": 2,
+    "indexer_dim": 16,
+    "steps": 1000,
+    "warmup_steps": 50,
+    "batch_size": 32,
+    "lr": 0.001,
+    "use_local_crop": true,
+    "log_every": 50,
+    "eval_batches": 16,
+    "seed": 42
+  },
+  "before": {
+    "val_indexer_kl": 1.2267659790813923,
+    "val_topk_recall": 0.10364018636755645,
+    "val_cls_cos_sim": 0.737186849117279
+  },
+  "after": {
+    "val_indexer_kl": 0.5525676823065927,
+    "val_topk_recall": 0.5714188657390574,
+    "val_cls_cos_sim": 0.8110648207366467
+  }
+}
