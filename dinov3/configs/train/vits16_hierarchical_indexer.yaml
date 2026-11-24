@@ -17,12 +17,18 @@ student:
   attn_kwargs:
     region_size: 2          # r: Level 1 groups patches into r x r regions
     topk_regions: 8         # Level 1 candidate pool size M = topk_regions * r^2 = 32
-    k_semantic: 16          # Level 2 fine-grained tokens selected inside the pool
+    k_semantic: 32          # Level 2 max semantic tokens considered inside the pool (k_max)
+    dynamic_top_p: 0.5      # Dynamically select smallest top-k tokens per query with cumulative prob > 0.5
+    k_min: 1                # Minimum valid tokens kept per query
     local_window: 3         # 0 disables the local window branch
     indexer_heads: 2
     indexer_dim: 16
+    indexer_use_rope: true
+    indexer_rope_base: 100.0
     indexer_loss_weight: 1.0
-  sparse_layers: null       # e.g. [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] to keep the last 2 blocks dense
+  # Keep block 0 dense (no indexer / no KL) because its attention is sharply local/low-entropy;
+  # apply hierarchical_indexer to blocks 1..11.
+  sparse_layers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
   indexer_warmup_iters: 5000
 crops:
   global_crops_size: 224

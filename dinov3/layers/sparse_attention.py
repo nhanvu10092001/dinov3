@@ -703,6 +703,8 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         num_prefix_tokens: int = 1,
         store_attention: bool = False,
         k_semantic: int = 16,
+        dynamic_top_p: Optional[float] = None,
+        k_min: int = 1,
         local_window: int = 3,
         indexer_heads: int = 2,
         indexer_dim: int = 16,
@@ -719,7 +721,11 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         )
         assert indexer_mode in self.INDEXER_MODES
         assert local_window == 0 or local_window % 2 == 1
+        assert dynamic_top_p is None or (0.0 < dynamic_top_p <= 1.0), "dynamic_top_p must be in (0, 1] or None"
+        assert k_min >= 1
         self.k_semantic = k_semantic
+        self.dynamic_top_p = dynamic_top_p
+        self.k_min = k_min
         self.local_window = local_window
         self.indexer_loss_weight = indexer_loss_weight
         self.indexer_mode = indexer_mode
@@ -735,8 +741,28 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         )
         self.last_indexer_loss: Optional[Tensor] = None
         self.last_semantic_idx: Optional[Tensor] = None
+        self.last_semantic_valid: Optional[Tensor] = None
+        self.last_dynamic_k: Optional[Tensor] = None
 
     # ---------------------------------------------------------------- helpers
+    def _apply_dynamic_top_p(self, top_vals: Tensor, row_logsumexp: Tensor, valid: Tensor) -> Tensor:
+        """
+        Keep the smallest prefix of sorted top-k candidates per query whose cumulative
+        indexer probability exp(top_vals - row_logsumexp) exceeds `self.dynamic_top_p`
+        (always keeping at least `self.k_min` valid tokens, and capped at `top_vals.shape[-1]`).
+        """
+        if self.dynamic_top_p is None or self.dynamic_top_p >= 1.0:
+            if self.store_attention:
+                self.last_dynamic_k = valid.sum(dim=-1).detach()
+            return valid
+        probs = torch.where(valid, (top_vals - row_logsumexp).exp(), torch.zeros_like(top_vals))
+        csum = probs.cumsum(dim=-1)
+        prev_csum = csum - probs
+        pos = torch.arange(top_vals.shape[-1], device=top_vals.device)
+        keep = valid & ((pos < self.k_min) | (prev_csum < self.dynamic_top_p))
+        if self.store_attention:
+            self.last_dynamic_k = keep.sum(dim=-1).detach()
+        return keep
     def _aux_enabled(self) -> bool:
         return self.training and torch.is_grad_enabled() and self.indexer_loss_weight > 0
 
@@ -775,7 +801,7 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         k_eff = min(self.k_semantic, Np)
         with torch.no_grad():
             # all-pairs indexer scores, chunked over queries; never stored for backward
-            vals_l, idx_l = [], []
+            vals_l, idx_l, lse_l = [], [], []
             for s in range(0, Np, self.indexer_chunk_size):
                 e = min(s + self.indexer_chunk_size, Np)
                 I_c = self.indexer.scores(qI[:, s:e].detach(), kI.detach(), wI[:, s:e].detach()).float()
@@ -783,9 +809,14 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
                 v_c, i_c = I_c.topk(k_eff, dim=-1)
                 vals_l.append(v_c)
                 idx_l.append(i_c)
+                if self.dynamic_top_p is not None and self.dynamic_top_p < 1.0:
+                    lse_l.append(I_c.logsumexp(dim=-1, keepdim=True))
             vals, sem_idx = torch.cat(vals_l, 1), torch.cat(idx_l, 1)  # (B,Np,k)
             sem_valid = torch.isfinite(vals)
+            row_lse = torch.cat(lse_l, 1) if lse_l else vals.new_zeros(B, Np, 1)
+            sem_valid = self._apply_dynamic_top_p(vals, row_lse, sem_valid)
         self.last_semantic_idx = sem_idx.detach() if self.store_attention else None
+        self.last_semantic_valid = sem_valid.detach() if self.store_attention else None
 
         # gather semantic keys / values (shared selection for all heads)
         g_idx = sem_idx.reshape(B, 1, Np * k_eff, 1).expand(B, h, Np * k_eff, d)
@@ -854,7 +885,7 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
     def extra_repr(self) -> str:
         return (
             super().extra_repr()
-            + f", k_semantic={self.k_semantic}, local_window={self.local_window}, indexer_mode={self.indexer_mode}"
+            + f", k_semantic={self.k_semantic}, dynamic_top_p={self.dynamic_top_p}, local_window={self.local_window}, indexer_mode={self.indexer_mode}"
         )
 
 
@@ -872,9 +903,11 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
         regions per query region to form a candidate pool of M = topk_regions * r^2 tokens.
       Level 2 (Token, O(N * M)):
         Run `LightningIndexer.scores_at` only on the M candidate tokens per query (excluding the
-        exact w x w local window so no key is counted twice), and pick top-`k_semantic` tokens.
+        exact w x w local window so no key is counted twice), and pick top-`k_semantic` tokens
+        (or dynamically truncate the smallest prefix whose cumulative indexer probability exceeds
+        `dynamic_top_p`, e.g. 0.5).
       Attention:
-        One exact softmax over: prefix tokens U local w x w window U top-`k_semantic` tokens.
+        One exact softmax over: prefix tokens U local w x w window U selected semantic tokens.
 
     Subclasses `LightningIndexerAttention`, so two-stage training (`dense_distill` warm-up ->
     `sparse` KL on selected keys), `set_indexer_mode`, and `collect_indexer_losses` work identically.
@@ -896,6 +929,8 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
         region_size: int = 2,
         topk_regions: int = 8,
         k_semantic: int = 16,
+        dynamic_top_p: Optional[float] = None,
+        k_min: int = 1,
         local_window: int = 3,
         indexer_heads: int = 2,
         indexer_dim: int = 16,
@@ -917,6 +952,8 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
             num_prefix_tokens=num_prefix_tokens,
             store_attention=store_attention,
             k_semantic=k_semantic,
+            dynamic_top_p=dynamic_top_p,
+            k_min=k_min,
             local_window=local_window,
             indexer_heads=indexer_heads,
             indexer_dim=indexer_dim,
@@ -1026,9 +1063,15 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
             vals, sub_idx = I_pool.topk(k_eff, dim=-1)  # (B, Np, k_eff)
             sem_idx = torch.gather(pool_tok_idx, -1, sub_idx)  # (B, Np, k_eff)
             sem_valid = torch.isfinite(vals)
+            if self.dynamic_top_p is not None and self.dynamic_top_p < 1.0:
+                row_lse = I_pool.logsumexp(dim=-1, keepdim=True)
+            else:
+                row_lse = vals.new_zeros(B, Np, 1)
+            sem_valid = self._apply_dynamic_top_p(vals, row_lse, sem_valid)
 
         self.last_route_idx = reg_idx.detach() if self.store_attention else None
         self.last_semantic_idx = sem_idx.detach() if self.store_attention else None
+        self.last_semantic_valid = sem_valid.detach() if self.store_attention else None
 
         # ---- gather semantic keys / values (shared selection for all heads)
         g_idx = sem_idx.reshape(B, 1, Np * k_eff, 1).expand(B, h, Np * k_eff, d)

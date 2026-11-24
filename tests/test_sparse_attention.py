@@ -169,6 +169,31 @@ def test_indexer_with_dinov3_rope(cls, rope_dim):
         assert m.indexer.wq.weight.grad is not None and m.indexer.wq.weight.grad.abs().sum() > 0
 
 
+@pytest.mark.parametrize("cls", [LightningIndexerAttention, HierarchicalIndexerAttention])
+def test_indexer_dynamic_top_p(cls):
+    grid = (6, 6)
+    m = _make(
+        cls,
+        P=1,
+        k_semantic=16,
+        dynamic_top_p=0.5,
+        k_min=2,
+        local_window=3,
+        indexer_use_rope=True,
+        store_attention=True,
+    ).train()
+    x = torch.randn(2, 1 + 36, DIM, requires_grad=True)
+    rope = _rope(*grid)
+    y = m(x, rope=rope, grid_size=grid)
+    assert y.shape == x.shape and torch.isfinite(y).all()
+    assert m.last_dynamic_k is not None
+    assert m.last_dynamic_k.shape == (2, 36)
+    assert (m.last_dynamic_k >= 2).all() and (m.last_dynamic_k <= 16).all()
+    assert (m.last_semantic_valid.sum(-1) == m.last_dynamic_k).all()
+    y.sum().backward()
+    assert m.indexer.wq.weight.grad is not None and m.indexer.wq.weight.grad.abs().sum() > 0
+
+
 def test_s3_dense_mode_equals_dense():
     m = _make(SpatialSemanticAttention, P=1, sparse_mode="dense")
     x = torch.randn(2, 1 + 36, DIM)

@@ -110,6 +110,7 @@ class ParquetImageDataset(IterableDataset):
 def load_pretrained_dinov3_vits16(
     attn_type: str,
     attn_kwargs: dict,
+    sparse_layers: Optional[List[int]] = None,
     hf_repo: str = "timm/vit_small_patch16_dinov3.lvd1689m",
 ) -> torch.nn.Module:
     ckpt_path = hf_hub_download(hf_repo, "model.safetensors")
@@ -131,6 +132,7 @@ def load_pretrained_dinov3_vits16(
         pos_embed_rope_dtype="fp32",
         attn_type=attn_type,
         attn_kwargs=attn_kwargs,
+        sparse_layers=sparse_layers,
     )
     model.init_weights()
     missing, unexpected = model.load_state_dict(mapped, strict=False)
@@ -200,18 +202,25 @@ def evaluate_indexer(
 
                 # Recall@k of actual selected indices (hierarchical or flat) vs dense top-k
                 k_sem = attn_mod.k_semantic
-                true_topk = target.masked_fill(excl, -1.0).topk(k_sem, dim=-1).indices  # (B, Np, k)
+                true_topk = target.masked_fill(excl, -1.0).topk(min(16, k_sem), dim=-1).indices  # (B, Np, k_ref)
                 # Run sparse attention on x_norm to get last_semantic_idx for this exact dense input
                 attn_mod.store_attention = True
                 _ = attn_mod(x_norm, rope=rope, grid_size=grid)
                 sel_idx = attn_mod.last_semantic_idx  # (B, Np, k)
-                hit = (true_topk.unsqueeze(-1) == sel_idx.unsqueeze(-2)).any(-1).float().mean().item()
+                sel_valid = getattr(attn_mod, "last_semantic_valid", None)
+                match = true_topk.unsqueeze(-1) == sel_idx.unsqueeze(-2)
+                if sel_valid is not None:
+                    match = match & sel_valid.unsqueeze(-2)
+                hit = match.any(-1).float().mean().item()
                 recalls_by_block.setdefault(li, []).append(hit)
 
             # Advance x along the dense trajectory so every block is evaluated on clean dense inputs
-            attn_mod.indexer_mode = "dense_distill"
-            x = blk(x, rope, grid)
-            attn_mod.indexer_mode = "sparse"
+            if isinstance(attn_mod, LightningIndexerAttention):
+                attn_mod.indexer_mode = "dense_distill"
+                x = blk(x, rope, grid)
+                attn_mod.indexer_mode = "sparse"
+            else:
+                x = blk(x, rope, grid)
 
         for blk in model.blocks:
             if isinstance(blk.attn, LightningIndexerAttention):
@@ -235,12 +244,15 @@ def main():
     parser.add_argument("--region-size", type=int, default=2)
     parser.add_argument("--topk-regions", type=int, default=8)
     parser.add_argument("--k-semantic", type=int, default=16)
+    parser.add_argument("--dynamic-top-p", type=float, default=None, help="Dynamically select smallest top-k tokens per query with cumulative prob > p (e.g. 0.5)")
+    parser.add_argument("--k-min", type=int, default=1, help="Minimum tokens kept per query when dynamic_top_p is set")
     parser.add_argument("--local-window", type=int, default=3)
     parser.add_argument("--indexer-heads", type=int, default=2)
     parser.add_argument("--indexer-dim", type=int, default=16)
     parser.add_argument("--indexer-use-rope", action="store_true", help="Enable DINOv3 2D RoPE inside LightningIndexer")
     parser.add_argument("--indexer-rope-dim", type=int, default=None, help="Partial RoPE dim inside indexer (default: full indexer_dim)")
     parser.add_argument("--indexer-rope-base", type=float, default=100.0)
+    parser.add_argument("--dense-first-blocks", type=int, default=1, help="Number of initial blocks kept as dense SelfAttention (no indexer/KL)")
     parser.add_argument("--steps", type=int, default=1000)
     parser.add_argument("--warmup-steps", type=int, default=50)
     parser.add_argument("--batch-size", type=int, default=32)
@@ -298,6 +310,8 @@ def main():
 
     attn_kwargs = dict(
         k_semantic=args.k_semantic,
+        dynamic_top_p=args.dynamic_top_p,
+        k_min=args.k_min,
         local_window=args.local_window,
         indexer_heads=args.indexer_heads,
         indexer_dim=args.indexer_dim,
@@ -309,7 +323,10 @@ def main():
     if args.attn_type == "hierarchical_indexer":
         attn_kwargs.update(region_size=args.region_size, topk_regions=args.topk_regions)
 
-    model = load_pretrained_dinov3_vits16(args.attn_type, attn_kwargs).to(device)
+    sparse_layers = list(range(args.dense_first_blocks, 12)) if args.dense_first_blocks > 0 else None
+    model = load_pretrained_dinov3_vits16(args.attn_type, attn_kwargs, sparse_layers=sparse_layers).to(device)
+    dense_count = sum(type(b.attn).__name__ == "SelfAttention" for b in model.blocks)
+    print(f"[Arch] dense_blocks={dense_count} (0..{args.dense_first_blocks-1}), sparse_blocks={12 - dense_count}", flush=True)
 
     # Freeze entire backbone; train ONLY indexer.*
     for p in model.parameters():
@@ -392,17 +409,21 @@ def main():
     )
 
     os.makedirs(args.output_dir, exist_ok=True)
-    rope_tag = ""
+    tags = []
+    if args.dense_first_blocks > 0:
+        tags.append(f"df{args.dense_first_blocks}")
     if args.indexer_use_rope:
         rdim = args.indexer_dim if args.indexer_rope_dim is None else args.indexer_rope_dim
-        rope_tag = f"_rope{rdim}"
-    ckpt_name = f"dinov3_vits16_{args.attn_type}{rope_tag}_warmup.pth"
+        tags.append(f"rope{rdim}")
+    tag_str = ("_" + "_".join(tags)) if tags else ""
+    ckpt_name = f"dinov3_vits16_{args.attn_type}{tag_str}_warmup.pth"
     ckpt_path = os.path.join(args.output_dir, ckpt_name)
     indexer_sd = {k: v.cpu() for k, v in model.state_dict().items() if ".indexer." in k}
     torch.save(
         {
             "attn_type": args.attn_type,
             "attn_kwargs": attn_kwargs,
+            "sparse_layers": sparse_layers,
             "args": vars(args),
             "before_metrics": before_metrics,
             "after_metrics": after_metrics,
@@ -411,7 +432,7 @@ def main():
         },
         ckpt_path,
     )
-    metrics_path = os.path.join(args.output_dir, f"dinov3_vits16_{args.attn_type}{rope_tag}_warmup_metrics.json")
+    metrics_path = os.path.join(args.output_dir, f"dinov3_vits16_{args.attn_type}{tag_str}_warmup_metrics.json")
     with open(metrics_path, "w") as f:
         json.dump({"args": vars(args), "before": before_metrics, "after": after_metrics}, f, indent=2)
     print(f"[Saved] checkpoint -> {ckpt_path}", flush=True)
