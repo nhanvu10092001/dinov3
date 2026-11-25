@@ -313,7 +313,6 @@ def main():
     attn_kwargs_topp50 = dict(
         region_size=2,
         topk_regions=8,
-        k_semantic=32,
         dynamic_top_p=0.5,
         k_min=1,
         local_window=3,

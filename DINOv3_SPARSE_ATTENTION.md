@@ -192,7 +192,7 @@ sparse_layers: null   # vd [0..9] để giữ 2 block cuối dense
 **Method B** — [vits16_lightning_indexer.yaml](file:///Users/si/Documents/Study/DINOv3/dinov3/configs/train/vits16_lightning_indexer.yaml)
 ```yaml
 attn_type: lightning_indexer
-attn_kwargs: {k_semantic: 16, local_window: 3, indexer_heads: 2, indexer_dim: 16, indexer_loss_weight: 1.0}
+attn_kwargs: {dynamic_top_p: 0.5, k_min: 1, local_window: 3, indexer_heads: 2, indexer_dim: 16, indexer_loss_weight: 1.0}
 indexer_warmup_iters: 5000
 ```
 
@@ -202,7 +202,6 @@ attn_type: hierarchical_indexer
 attn_kwargs:
   region_size: 2
   topk_regions: 8
-  k_semantic: 32
   dynamic_top_p: 0.5
   k_min: 1
   local_window: 3

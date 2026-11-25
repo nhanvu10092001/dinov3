@@ -17,7 +17,6 @@ student:
   attn_kwargs:
     region_size: 2          # r: Level 1 groups patches into r x r regions
     topk_regions: 8         # Level 1 candidate pool size M = topk_regions * r^2 = 32
-    k_semantic: 32          # Level 2 max semantic tokens considered inside the pool (k_max)
     dynamic_top_p: 0.5      # Dynamically select smallest top-k tokens per query with cumulative prob > 0.5
     k_min: 1                # Minimum valid tokens kept per query
     local_window: 3         # 0 disables the local window branch

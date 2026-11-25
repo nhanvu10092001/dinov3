@@ -27,8 +27,8 @@ ALL_CLASSES = {
     "s3": (SpatialSemanticAttention, dict(k_semantic=8)),
     "multiscale_window": (MultiScale2DWindowAttention, dict(head_window_sizes=(3, 5, -1, -1))),
     "region_routing": (RegionRoutingAttention, dict(region_size=2, topk_regions=3)),
-    "lightning_indexer": (LightningIndexerAttention, dict(k_semantic=8)),
-    "hierarchical_indexer": (HierarchicalIndexerAttention, dict(region_size=2, topk_regions=4, k_semantic=8)),
+    "lightning_indexer": (LightningIndexerAttention, dict(dynamic_top_p=0.5)),
+    "hierarchical_indexer": (HierarchicalIndexerAttention, dict(region_size=2, topk_regions=4, dynamic_top_p=0.5)),
 }
 
 
@@ -108,11 +108,11 @@ def test_region_routing_with_local_window_no_double_counting():
 
 def test_lightning_equals_dense_when_k_covers_all():
     grid = (5, 5)
-    m = _make(LightningIndexerAttention, P=5, k_semantic=10_000, local_window=0)
+    m = _make(LightningIndexerAttention, P=5, dynamic_top_p=1.0, local_window=0)
     x = torch.randn(2, 5 + 25, DIM)
     rope = _rope(*grid)
     torch.testing.assert_close(m(x, rope=rope, grid_size=grid), _copy_dense(m)(x, rope=rope), rtol=1e-4, atol=1e-5)
-    m2 = _make(LightningIndexerAttention, P=5, k_semantic=10_000, local_window=3)  # window + rest == all
+    m2 = _make(LightningIndexerAttention, P=5, dynamic_top_p=1.0, local_window=3)  # window + rest == all
     torch.testing.assert_close(m2(x, rope=rope, grid_size=grid), _copy_dense(m2)(x, rope=rope), rtol=1e-4, atol=1e-5)
 
 
@@ -124,7 +124,7 @@ def test_hierarchical_equals_dense_when_all_covered(grid, local_window):
         P=5,
         region_size=2,
         topk_regions=10_000,
-        k_semantic=10_000,
+        dynamic_top_p=1.0,
         local_window=local_window,
     )
     x = torch.randn(2, 5 + grid[0] * grid[1], DIM)
@@ -135,7 +135,7 @@ def test_hierarchical_equals_dense_when_all_covered(grid, local_window):
 def test_hierarchical_tiny_grid_all_local_no_nan():
     # 2x2 grid with 3x3 local window -> all patches are local, 0 non-local candidates
     grid = (2, 2)
-    m = _make(HierarchicalIndexerAttention, P=1, region_size=2, topk_regions=4, k_semantic=8, local_window=3).train()
+    m = _make(HierarchicalIndexerAttention, P=1, region_size=2, topk_regions=4, dynamic_top_p=0.5, local_window=3).train()
     x = torch.randn(2, 1 + 4, DIM, requires_grad=True)
     y = m(x, rope=_rope(*grid), grid_size=grid)
     assert torch.isfinite(y).all()
@@ -150,7 +150,7 @@ def test_indexer_with_dinov3_rope(cls, rope_dim):
     m = _make(
         cls,
         P=5,
-        k_semantic=8,
+        dynamic_top_p=0.5,
         local_window=3,
         indexer_heads=2,
         indexer_dim=16,
@@ -175,7 +175,6 @@ def test_indexer_dynamic_top_p(cls):
     m = _make(
         cls,
         P=1,
-        k_semantic=16,
         dynamic_top_p=0.5,
         k_min=2,
         local_window=3,
@@ -188,8 +187,10 @@ def test_indexer_dynamic_top_p(cls):
     assert y.shape == x.shape and torch.isfinite(y).all()
     assert m.last_dynamic_k is not None
     assert m.last_dynamic_k.shape == (2, 36)
-    assert (m.last_dynamic_k >= 2).all() and (m.last_dynamic_k <= 16).all()
+    assert (m.last_dynamic_k >= 2).all()
     assert (m.last_semantic_valid.sum(-1) == m.last_dynamic_k).all()
+    # Tensor width dynamically trimmed to batch max active k
+    assert m.last_semantic_idx.shape[-1] == int(m.last_dynamic_k.max().item())
     y.sum().backward()
     assert m.indexer.wq.weight.grad is not None and m.indexer.wq.weight.grad.abs().sum() > 0
 
@@ -202,7 +203,7 @@ def test_dynamic_local_window_with_spillover_equals_dense_when_all_covered(cls, 
     local window or spilled over into the global pool with zero double-counting)."""
     kw = dict(
         P=5,
-        k_semantic=10_000,
+        dynamic_top_p=1.0,
         local_window=3,
         dynamic_local_windows=(3, 5, 7),
         dynamic_local_top_p=0.65,
@@ -233,7 +234,6 @@ def test_dynamic_local_window_thresholds_and_spillover_disjointness(cls):
     for p_loc, expected_w in [(1e-6, 3), (0.65, None), (1.0, 7)]:
         kw = dict(
             P=1,
-            k_semantic=16,
             dynamic_top_p=0.5,
             k_min=2,
             local_window=3,
@@ -272,7 +272,6 @@ def test_dynamic_local_window_auto_grows_beyond_7x7_across_resolutions(cls):
     windows automatically grow (3, 5, 7, 9, 11, ...) with the resolution grid (not capped at 7x7)."""
     kw = dict(
         P=1,
-        k_semantic=16,
         dynamic_top_p=0.5,
         local_window=3,
         dynamic_local_windows=None,
@@ -355,7 +354,7 @@ def test_indexer_aux_loss_trains_only_indexer(cls, mode):
     rope = _rope(*grid)
     grads = {}
     for w in (0.0, 1.0):
-        m = _make(cls, P=1, k_semantic=8, indexer_loss_weight=w, indexer_mode=mode).train()
+        m = _make(cls, P=1, dynamic_top_p=0.5, indexer_loss_weight=w, indexer_mode=mode).train()
         xi = x.clone().requires_grad_(True)
         m(xi, rope=rope, grid_size=grid).sum().backward()
         grads[w] = (m.qkv.weight.grad.clone(), xi.grad.clone(), m.indexer.wq.weight.grad)
@@ -371,7 +370,7 @@ def test_indexer_learns_to_match_dense_topk():
     """Distilling the indexer increases its top-k overlap with the dense attention top-k."""
     torch.manual_seed(0)
     grid = (8, 8)
-    m = _make(LightningIndexerAttention, P=1, k_semantic=8, indexer_mode="dense_distill").train()
+    m = _make(LightningIndexerAttention, P=1, dynamic_top_p=0.5, indexer_mode="dense_distill").train()
     for p in m.parameters():
         p.requires_grad_(False)
     for p in m.indexer.parameters():
@@ -406,8 +405,8 @@ def test_indexer_learns_to_match_dense_topk():
     ("s3", dict(k_semantic=8)),
     ("multiscale_window", dict(head_window_sizes=(3, 5, 7, -1, -1, -1))),
     ("region_routing", dict(region_size=2, topk_regions=4)),
-    ("lightning_indexer", dict(k_semantic=8)),
-    ("hierarchical_indexer", dict(region_size=2, topk_regions=4, k_semantic=8)),
+    ("lightning_indexer", dict(dynamic_top_p=0.5)),
+    ("hierarchical_indexer", dict(region_size=2, topk_regions=4, dynamic_top_p=0.5)),
 ])
 def test_vit_small_integration(attn_type, kw):
     model = vit_small(n_storage_tokens=4, attn_type=attn_type, attn_kwargs=kw, sparse_layers=[0, 1, -1])
@@ -444,7 +443,7 @@ def test_dense_checkpoint_loads_into_sparse_models():
 
 @pytest.mark.parametrize("attn_type", ["lightning_indexer", "hierarchical_indexer"])
 def test_helpers(attn_type):
-    model = vit_small(attn_type=attn_type, attn_kwargs=dict(k_semantic=4), sparse_layers=[-1])
+    model = vit_small(attn_type=attn_type, attn_kwargs=dict(dynamic_top_p=0.5), sparse_layers=[-1])
     model.init_weights()
     set_indexer_mode(model, "dense_distill")
     assert model.blocks[-1].attn.indexer_mode == "dense_distill"

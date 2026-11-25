@@ -17,3 +17,4 @@ dist/
 # Ignore vscode directory
 .vscode/
 data/*
+*.pth

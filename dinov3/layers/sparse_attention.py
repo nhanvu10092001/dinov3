@@ -702,8 +702,8 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         *,
         num_prefix_tokens: int = 1,
         store_attention: bool = False,
-        k_semantic: int = 16,
-        dynamic_top_p: Optional[float] = None,
+        k_semantic: Optional[int] = None,
+        dynamic_top_p: Optional[float] = 0.5,
         k_min: int = 1,
         local_window: int = 3,
         dynamic_local_windows: Optional[Sequence[int]] = None,
@@ -730,6 +730,7 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         )
         assert 0.0 < dynamic_local_max_ratio <= 1.0, "dynamic_local_max_ratio must be in (0, 1]"
         assert k_min >= 1
+        assert k_semantic is None or k_semantic >= 1, "k_semantic must be >= 1 or None"
         if dynamic_local_windows is not None:
             win_tuple = tuple(sorted(set(int(w) for w in dynamic_local_windows)))
             assert len(win_tuple) >= 1 and all(w >= 1 and w % 2 == 1 for w in win_tuple), (
@@ -910,7 +911,7 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         q_p, k_p, v_p = q[:, :, P:], k[:, :, P:], v[:, :, P:]
 
         qI, kI, wI = self.indexer.project(x[:, P:].detach(), grid=grid)  # grad -> indexer only
-        k_eff = min(self.k_semantic, Np)
+        k_cap = Np if self.k_semantic is None else min(self.k_semantic, Np)
         dyn_loc = self._dynamic_local_enabled()
 
         with torch.no_grad():
@@ -948,15 +949,28 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
                     I_c = I_c.masked_fill(excl_c, float("-inf"))
                 else:
                     I_c = I_c.masked_fill(excl[s:e], float("-inf"))
-                v_c, i_c = I_c.topk(k_eff, dim=-1)
+                if k_cap < Np:
+                    v_c, i_c = I_c.topk(k_cap, dim=-1)
+                else:
+                    v_c, i_c = I_c.sort(dim=-1, descending=True)
                 vals_l.append(v_c)
                 idx_l.append(i_c)
                 if self.dynamic_top_p is not None and self.dynamic_top_p < 1.0:
                     lse_l.append(I_c.logsumexp(dim=-1, keepdim=True))
-            vals, sem_idx = torch.cat(vals_l, 1), torch.cat(idx_l, 1)  # (B,Np,k)
+            vals, sem_idx = torch.cat(vals_l, 1), torch.cat(idx_l, 1)  # (B,Np,k_cap)
             sem_valid = torch.isfinite(vals)
             row_lse = torch.cat(lse_l, 1) if lse_l else vals.new_zeros(B, Np, 1)
             sem_valid = self._apply_dynamic_top_p(vals, row_lse, sem_valid)
+
+            # Trim tensor width to the actual maximum dynamic-k needed in this batch when k_semantic is not fixed
+            compiling = getattr(torch, "compiler", None) is not None and torch.compiler.is_compiling()
+            if self.k_semantic is None and self.dynamic_top_p is not None and self.dynamic_top_p < 1.0 and not compiling:
+                k_eff = max(1, int(sem_valid.sum(dim=-1).max().item()))
+                vals = vals[..., :k_eff]
+                sem_idx = sem_idx[..., :k_eff]
+                sem_valid = sem_valid[..., :k_eff]
+            else:
+                k_eff = vals.shape[-1]
         self.last_semantic_idx = sem_idx.detach() if self.store_attention else None
         self.last_semantic_valid = sem_valid.detach() if self.store_attention else None
 
@@ -1080,8 +1094,8 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
         store_attention: bool = False,
         region_size: int = 2,
         topk_regions: int = 8,
-        k_semantic: int = 16,
-        dynamic_top_p: Optional[float] = None,
+        k_semantic: Optional[int] = None,
+        dynamic_top_p: Optional[float] = 0.5,
         k_min: int = 1,
         local_window: int = 3,
         dynamic_local_windows: Optional[Sequence[int]] = None,
@@ -1243,15 +1257,28 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
                 pool_tok_idx = torch.cat([win_idx_b, pool_tok_idx], dim=-1)  # (B, Np, W_max^2 + M)
                 I_pool = torch.cat([I_spill, I_pool], dim=-1)  # (B, Np, W_max^2 + M)
 
-            k_eff = min(self.k_semantic, pool_tok_idx.shape[-1])
-            vals, sub_idx = I_pool.topk(k_eff, dim=-1)  # (B, Np, k_eff)
-            sem_idx = torch.gather(pool_tok_idx, -1, sub_idx)  # (B, Np, k_eff)
+            pool_size = pool_tok_idx.shape[-1]
+            if self.k_semantic is not None and self.k_semantic < pool_size:
+                vals, sub_idx = I_pool.topk(self.k_semantic, dim=-1)  # (B, Np, k_cap)
+            else:
+                vals, sub_idx = I_pool.sort(dim=-1, descending=True)  # (B, Np, pool_size)
+            sem_idx = torch.gather(pool_tok_idx, -1, sub_idx)
             sem_valid = torch.isfinite(vals)
             if self.dynamic_top_p is not None and self.dynamic_top_p < 1.0:
                 row_lse = I_pool.logsumexp(dim=-1, keepdim=True)
             else:
                 row_lse = vals.new_zeros(B, Np, 1)
             sem_valid = self._apply_dynamic_top_p(vals, row_lse, sem_valid)
+
+            # Trim tensor width to the actual maximum dynamic-k needed in this batch when k_semantic is not fixed
+            compiling = getattr(torch, "compiler", None) is not None and torch.compiler.is_compiling()
+            if self.k_semantic is None and self.dynamic_top_p is not None and self.dynamic_top_p < 1.0 and not compiling:
+                k_eff = max(1, int(sem_valid.sum(dim=-1).max().item()))
+                vals = vals[..., :k_eff]
+                sem_idx = sem_idx[..., :k_eff]
+                sem_valid = sem_valid[..., :k_eff]
+            else:
+                k_eff = vals.shape[-1]
 
         self.last_route_idx = reg_idx.detach() if self.store_attention else None
         self.last_semantic_idx = sem_idx.detach() if self.store_attention else None

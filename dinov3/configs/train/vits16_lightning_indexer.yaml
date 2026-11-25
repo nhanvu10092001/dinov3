@@ -14,7 +14,8 @@ student:
   layerscale: 1.0e-05
   attn_type: lightning_indexer
   attn_kwargs:
-    k_semantic: 16
+    dynamic_top_p: 0.5
+    k_min: 1
     local_window: 3
     indexer_heads: 2
     indexer_dim: 16

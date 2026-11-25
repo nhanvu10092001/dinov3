@@ -200,9 +200,8 @@ def evaluate_indexer(
                 kl = attn_mod._kl(target, I_full, ~excl.expand_as(target)).item()
                 kls_by_block.setdefault(li, []).append(kl)
 
-                # Recall@k of actual selected indices (hierarchical or flat) vs dense top-k
-                k_sem = attn_mod.k_semantic
-                true_topk = target.masked_fill(excl, -1.0).topk(min(16, k_sem), dim=-1).indices  # (B, Np, k_ref)
+                # Recall of actual dynamically selected indices (hierarchical or flat) vs dense top-16
+                true_topk = target.masked_fill(excl, -1.0).topk(min(16, target.shape[-1]), dim=-1).indices  # (B, Np, k_ref)
                 # Run sparse attention on x_norm to get last_semantic_idx for this exact dense input
                 attn_mod.store_attention = True
                 _ = attn_mod(x_norm, rope=rope, grid_size=grid)
@@ -243,8 +242,7 @@ def main():
     parser.add_argument("--attn-type", type=str, default="hierarchical_indexer", choices=["hierarchical_indexer", "lightning_indexer"])
     parser.add_argument("--region-size", type=int, default=2)
     parser.add_argument("--topk-regions", type=int, default=8)
-    parser.add_argument("--k-semantic", type=int, default=16)
-    parser.add_argument("--dynamic-top-p", type=float, default=None, help="Dynamically select smallest top-k tokens per query with cumulative prob > p (e.g. 0.5)")
+    parser.add_argument("--dynamic-top-p", type=float, default=0.5, help="Dynamically select smallest top-k tokens per query with cumulative prob > p (e.g. 0.5)")
     parser.add_argument("--k-min", type=int, default=1, help="Minimum tokens kept per query when dynamic_top_p is set")
     parser.add_argument("--local-window", type=int, default=3)
     parser.add_argument("--indexer-heads", type=int, default=2)
@@ -309,7 +307,6 @@ def main():
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, num_workers=0)
 
     attn_kwargs = dict(
-        k_semantic=args.k_semantic,
         dynamic_top_p=args.dynamic_top_p,
         k_min=args.k_min,
         local_window=args.local_window,

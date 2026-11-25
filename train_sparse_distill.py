@@ -111,7 +111,6 @@ def main():
     parser.add_argument("--output-dir", type=str, default="/Users/si/Documents/Study/DINOv3/checkpoints")
     parser.add_argument("--region-size", type=int, default=2)
     parser.add_argument("--topk-regions", type=int, default=8)
-    parser.add_argument("--k-semantic", type=int, default=32)
     parser.add_argument("--dynamic-top-p", type=float, default=0.5)
     parser.add_argument("--k-min", type=int, default=1)
     parser.add_argument("--local-window", type=int, default=3)
@@ -181,7 +180,6 @@ def main():
     attn_kwargs = dict(
         region_size=args.region_size,
         topk_regions=args.topk_regions,
-        k_semantic=args.k_semantic,
         dynamic_top_p=args.dynamic_top_p,
         k_min=args.k_min,
         local_window=args.local_window,
@@ -253,7 +251,7 @@ def main():
         return 0.5 * (1.0 + math.cos(math.pi * progress))
 
     os.makedirs(args.output_dir, exist_ok=True)
-    p_tag = f"topp{int(args.dynamic_top_p*100)}" if args.dynamic_top_p is not None else f"k{args.k_semantic}"
+    p_tag = f"topp{int(args.dynamic_top_p*100)}" if args.dynamic_top_p is not None else "dynamic"
     ckpt_path = os.path.join(
         args.output_dir, f"dinov3_vits16_hierarchical_indexer_stage2_{p_tag}.pth"
     )
