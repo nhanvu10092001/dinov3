@@ -706,6 +706,9 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         dynamic_top_p: Optional[float] = None,
         k_min: int = 1,
         local_window: int = 3,
+        dynamic_local_windows: Optional[Sequence[int]] = None,
+        dynamic_local_top_p: Optional[float] = None,
+        dynamic_local_max_ratio: float = 0.5,
         indexer_heads: int = 2,
         indexer_dim: int = 16,
         indexer_use_rope: bool = False,
@@ -722,7 +725,21 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         assert indexer_mode in self.INDEXER_MODES
         assert local_window == 0 or local_window % 2 == 1
         assert dynamic_top_p is None or (0.0 < dynamic_top_p <= 1.0), "dynamic_top_p must be in (0, 1] or None"
+        assert dynamic_local_top_p is None or (0.0 < dynamic_local_top_p <= 1.0), (
+            "dynamic_local_top_p must be in (0, 1] or None"
+        )
+        assert 0.0 < dynamic_local_max_ratio <= 1.0, "dynamic_local_max_ratio must be in (0, 1]"
         assert k_min >= 1
+        if dynamic_local_windows is not None:
+            win_tuple = tuple(sorted(set(int(w) for w in dynamic_local_windows)))
+            assert len(win_tuple) >= 1 and all(w >= 1 and w % 2 == 1 for w in win_tuple), (
+                "dynamic_local_windows must contain positive odd window sizes (e.g. (3, 5, 7, 9, ...))"
+            )
+            self.dynamic_local_windows: Optional[Tuple[int, ...]] = win_tuple
+        else:
+            self.dynamic_local_windows = None
+        self.dynamic_local_top_p = dynamic_local_top_p
+        self.dynamic_local_max_ratio = dynamic_local_max_ratio
         self.k_semantic = k_semantic
         self.dynamic_top_p = dynamic_top_p
         self.k_min = k_min
@@ -743,6 +760,8 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         self.last_semantic_idx: Optional[Tensor] = None
         self.last_semantic_valid: Optional[Tensor] = None
         self.last_dynamic_k: Optional[Tensor] = None
+        self.last_local_window_size: Optional[Tensor] = None
+        self.last_local_valid: Optional[Tensor] = None
 
     # ---------------------------------------------------------------- helpers
     def _apply_dynamic_top_p(self, top_vals: Tensor, row_logsumexp: Tensor, valid: Tensor) -> Tensor:
@@ -784,6 +803,100 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
             self._cache[key] = torch.zeros(Np, Np, dtype=torch.bool, device=device)
         return self._cache[key]
 
+    def _dynamic_local_enabled(self) -> bool:
+        return self.local_window > 0 and self.dynamic_local_top_p is not None
+
+    def _resolve_dynamic_windows(self, grid: GridSize) -> Tuple[int, ...]:
+        """Resolve the increasing sequence of concentric odd window sizes (w_min, ..., w_max) for `grid`.
+        If `self.dynamic_local_windows` is explicitly set, uses it; otherwise automatically generates
+        all odd sizes starting from `self.local_window` (e.g. 3, 5, 7, 9, 11, ...) up to the resolution-scaled
+        bound `dynamic_local_max_ratio * min(H_g, W_g)` (not capped at 7x7)."""
+        if self.dynamic_local_windows is not None:
+            return self.dynamic_local_windows
+        H_g, W_g = grid
+        w_min = max(3, self.local_window)
+        r_min = w_min // 2
+        # Scale max radius with grid resolution: at 14x14 (224px) & ratio=0.5 -> r_max=3 (7x7);
+        # at 32x32 (512px) -> r_max=8 (17x17); at 64x64 (1024px) -> r_max=16 (33x33), etc.
+        max_side = max(1, int(math.floor(min(H_g, W_g) * self.dynamic_local_max_ratio)))
+        r_max = max(r_min, max_side // 2)
+        return tuple(2 * r + 1 for r in range(r_min, r_max + 1))
+
+    def _dynamic_window_meta(self, grid: GridSize, device):
+        """Precompute concentric window indices (Np, W_max^2), validity mask (Np, W_max^2),
+        and Chebyshev distance (W_max^2,) inside the largest window W_max for `grid`."""
+        windows = self._resolve_dynamic_windows(grid)
+        w_max = windows[-1]
+        key = ("dyn_win_meta", grid, windows, device)
+        if key not in self._cache:
+            H_g, W_g = grid
+            Np = H_g * W_g
+            idx_grid = torch.arange(1, Np + 1, device=device, dtype=torch.float32).view(1, 1, H_g, W_g)
+            unf = F.unfold(idx_grid, kernel_size=w_max, padding=w_max // 2)  # (1, W_max^2, Np)
+            unf_t = unf[0].transpose(0, 1).long()  # (Np, W_max^2)
+            win_valid = unf_t > 0  # (Np, W_max^2)
+            win_idx = (unf_t - 1).clamp(min=0)  # (Np, W_max^2)
+
+            rad_max = w_max // 2
+            offs = torch.arange(-rad_max, rad_max + 1, device=device)
+            dr, dc = torch.meshgrid(offs, offs, indexing="ij")
+            cheb = torch.maximum(dr.abs(), dc.abs()).reshape(-1)  # (W_max^2,)
+            cand_radii = torch.tensor([w // 2 for w in windows], dtype=torch.long, device=device)  # (K_w,)
+            self._cache[key] = (w_max, win_idx, win_valid, cheb, cand_radii)
+        return self._cache[key]
+
+    @torch.no_grad()
+    def _select_dynamic_local_window(
+        self, qI: Tensor, kI: Tensor, wI: Tensor, grid: GridSize
+    ) -> Tuple[int, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """
+        Evaluate increasing concentric windows (3x3, 5x5, 7x7, 9x9, 11x11, ..., W_max x W_max) per query:
+          1. Score the W_max x W_max neighbourhood with the Lightning Indexer: I_win (B, Np, W_max^2).
+          2. Vectorised ring accumulation (`scatter_add_` + `cumsum` over Chebyshev distance r = 0..r_max)
+             computes the cumulative probability mass of every concentric square in one pass (no Python loop).
+          3. Pick the smallest window w_i = 2*r_i + 1 whose cumulative probability mass >= `dynamic_local_top_p`
+             (fallback to W_max if < threshold).
+          4. Tokens inside w_i (cheb <= rad_i) form the solid local sliding window (`local_keep`).
+          5. Tokens outside w_i (cheb > rad_i) are NOT discarded: they are returned as `spillover_valid`
+             with their precomputed indexer scores `I_win` so they enter the global/semantic candidate pool.
+        Returns:
+          (w_max, win_idx (Np, W_max^2), rad_i (B, Np, 1), local_keep (B, Np, W_max^2),
+           spillover_valid (B, Np, W_max^2), I_win (B, Np, W_max^2))
+        """
+        B, Np, _, _ = qI.shape
+        w_max, win_idx, win_valid, cheb, cand_radii = self._dynamic_window_meta(grid, qI.device)
+        rad_max = w_max // 2
+        win_idx_b = win_idx.unsqueeze(0).expand(B, -1, -1)  # (B, Np, W_max^2)
+        I_win = self.indexer.scores_at(qI.detach(), kI.detach(), wI.detach(), win_idx_b).float()
+        I_win = I_win.masked_fill(~win_valid.unsqueeze(0), float("-inf"))
+        probs = I_win.softmax(dim=-1)  # (B, Np, W_max^2)
+
+        # Vectorised cumulative mass for all concentric radii 0..rad_max
+        ring_mass = probs.new_zeros((B, Np, rad_max + 1))
+        ring_mass.scatter_add_(-1, cheb.view(1, 1, -1).expand(B, Np, -1), probs)
+        cum_mass = ring_mass.cumsum(dim=-1)  # (B, Np, rad_max + 1)
+
+        # Evaluate candidate radii (e.g. r = 1, 2, 3, 4, 5, ... -> 3x3, 5x5, 7x7, 9x9, 11x11, ...)
+        cand_mass = cum_mass.index_select(-1, cand_radii)  # (B, Np, K_w)
+        hits = cand_mass >= self.dynamic_local_top_p
+        # Guarantee the largest candidate radius is selected if threshold is not met earlier
+        hits[..., -1] = True
+        first_idx = hits.to(torch.int64).argmax(dim=-1, keepdim=True)  # (B, Np, 1)
+        rad_i = cand_radii[first_idx]  # (B, Np, 1)
+
+        cheb_v = cheb.view(1, 1, -1)
+        win_valid_v = win_valid.unsqueeze(0)
+        local_keep = win_valid_v & (cheb_v <= rad_i)  # (B, Np, W_max^2)
+        spillover_valid = win_valid_v & (cheb_v > rad_i)  # (B, Np, W_max^2)
+
+        if self.store_attention:
+            self.last_local_window_size = (2 * rad_i.squeeze(-1) + 1).detach()
+            self.last_local_valid = local_keep.detach()
+        else:
+            self.last_local_window_size = None
+            self.last_local_valid = None
+        return w_max, win_idx, rad_i, local_keep, spillover_valid, I_win
+
     # ---------------------------------------------------------------- forward
     def _attention(self, q, k, v, P, grid, x):
         assert x is not None, "LightningIndexerAttention needs the block input x"
@@ -796,16 +909,45 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         Np = grid[0] * grid[1]
         q_p, k_p, v_p = q[:, :, P:], k[:, :, P:], v[:, :, P:]
 
-        excl = self._local_exclusion(grid, q.device)
         qI, kI, wI = self.indexer.project(x[:, P:].detach(), grid=grid)  # grad -> indexer only
         k_eff = min(self.k_semantic, Np)
+        dyn_loc = self._dynamic_local_enabled()
+
         with torch.no_grad():
+            if dyn_loc:
+                w_max, _, rad_i, local_keep, _, _ = self._select_dynamic_local_window(qI, kI, wI, grid)
+                H_g, W_g = grid
+                pr = torch.arange(H_g, device=q.device).repeat_interleave(W_g)
+                pc = torch.arange(W_g, device=q.device).repeat(H_g)
+            else:
+                excl = self._local_exclusion(grid, q.device)
+                if self.store_attention and self.local_window > 0:
+                    self.last_local_window_size = torch.full(
+                        (B, Np), self.local_window, dtype=torch.long, device=q.device
+                    )
+                    self.last_local_valid = self._window_valid(grid, self.local_window, q.device)[None].expand(
+                        B, -1, -1
+                    )
+                else:
+                    self.last_local_window_size = None
+                    self.last_local_valid = None
+
             # all-pairs indexer scores, chunked over queries; never stored for backward
             vals_l, idx_l, lse_l = [], [], []
             for s in range(0, Np, self.indexer_chunk_size):
                 e = min(s + self.indexer_chunk_size, Np)
                 I_c = self.indexer.scores(qI[:, s:e].detach(), kI.detach(), wI[:, s:e].detach()).float()
-                I_c = I_c.masked_fill(excl[s:e], float("-inf"))
+                if dyn_loc:
+                    # Exclude only each query's chosen dynamic local window (cheb <= rad_i);
+                    # spillover rings (rad_i < cheb <= w_max // 2) remain unmasked in the global pool!
+                    cheb_c = torch.maximum(
+                        (pr[s:e, None] - pr[None, :]).abs(),
+                        (pc[s:e, None] - pc[None, :]).abs(),
+                    )  # (e-s, Np)
+                    excl_c = cheb_c.unsqueeze(0) <= rad_i[:, s:e]  # (B, e-s, Np)
+                    I_c = I_c.masked_fill(excl_c, float("-inf"))
+                else:
+                    I_c = I_c.masked_fill(excl[s:e], float("-inf"))
                 v_c, i_c = I_c.topk(k_eff, dim=-1)
                 vals_l.append(v_c)
                 idx_l.append(i_c)
@@ -829,7 +971,11 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         if P > 0:
             parts.append((q_p @ k[:, :, :P].transpose(-1, -2)) * self.scale)
         if self.local_window > 0:
-            logits_loc, v_win = self._local_logits(q_p, k_p, v_p, grid, self.local_window)
+            if dyn_loc:
+                logits_loc, v_win = self._local_logits(q_p, k_p, v_p, grid, w_max)
+                logits_loc = logits_loc.masked_fill(~local_keep[:, None], float("-inf"))
+            else:
+                logits_loc, v_win = self._local_logits(q_p, k_p, v_p, grid, self.local_window)
             parts.append(logits_loc)
         parts.append(logits_sem)
         sizes = [t.shape[-1] for t in parts]
@@ -885,7 +1031,9 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
     def extra_repr(self) -> str:
         return (
             super().extra_repr()
-            + f", k_semantic={self.k_semantic}, dynamic_top_p={self.dynamic_top_p}, local_window={self.local_window}, indexer_mode={self.indexer_mode}"
+            + f", k_semantic={self.k_semantic}, dynamic_top_p={self.dynamic_top_p}, local_window={self.local_window}, "
+            + f"dynamic_local_windows={self.dynamic_local_windows}, dynamic_local_top_p={self.dynamic_local_top_p}, "
+            + f"indexer_mode={self.indexer_mode}"
         )
 
 
@@ -906,8 +1054,12 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
         exact w x w local window so no key is counted twice), and pick top-`k_semantic` tokens
         (or dynamically truncate the smallest prefix whose cumulative indexer probability exceeds
         `dynamic_top_p`, e.g. 0.5).
+        When `dynamic_local_top_p` is set, each query dynamically selects its concentric local
+        window w_i in `dynamic_local_windows` (e.g. (3, 5, 7)), and the non-selected outer rings
+        inside W_max x W_max spill over into the Level-2 global/semantic candidate pool so they
+        compete alongside the routed distant regions with zero double-counting.
       Attention:
-        One exact softmax over: prefix tokens U local w x w window U selected semantic tokens.
+        One exact softmax over: prefix tokens U dynamic local w_i x w_i window U selected semantic tokens.
 
     Subclasses `LightningIndexerAttention`, so two-stage training (`dense_distill` warm-up ->
     `sparse` KL on selected keys), `set_indexer_mode`, and `collect_indexer_losses` work identically.
@@ -932,6 +1084,9 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
         dynamic_top_p: Optional[float] = None,
         k_min: int = 1,
         local_window: int = 3,
+        dynamic_local_windows: Optional[Sequence[int]] = None,
+        dynamic_local_top_p: Optional[float] = None,
+        dynamic_local_max_ratio: float = 0.5,
         indexer_heads: int = 2,
         indexer_dim: int = 16,
         indexer_use_rope: bool = False,
@@ -955,6 +1110,9 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
             dynamic_top_p=dynamic_top_p,
             k_min=k_min,
             local_window=local_window,
+            dynamic_local_windows=dynamic_local_windows,
+            dynamic_local_top_p=dynamic_local_top_p,
+            dynamic_local_max_ratio=dynamic_local_max_ratio,
             indexer_heads=indexer_heads,
             indexer_dim=indexer_dim,
             indexer_use_rope=indexer_use_rope,
@@ -969,7 +1127,9 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
         self.last_route_idx: Optional[Tensor] = None
 
     def _hier_meta(self, grid: GridSize, device):
-        key = ("hier_idx", grid, self.region_size, self.local_window, device)
+        dyn_loc = self._dynamic_local_enabled()
+        eff_win = self._resolve_dynamic_windows(grid)[-1] if dyn_loc else self.local_window
+        key = ("hier_idx", grid, self.region_size, eff_win, device)
         if key not in self._cache:
             H_g, W_g = grid
             r = self.region_size
@@ -989,12 +1149,12 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
             pc = torch.arange(W_g, device=device).repeat(H_g)  # (Np,)
             patch_to_reg = (pr // r) * Rw + (pc // r)  # (Np,)
 
-            if self.local_window > 0:
-                rad = self.local_window // 2
+            if eff_win > 0:
+                rad = eff_win // 2
                 rr = torch.arange(Rh, device=device).repeat_interleave(Rw)
                 rc = torch.arange(Rw, device=device).repeat(Rh)
                 dist = torch.maximum((rr[:, None] - rr[None, :]).abs(), (rc[:, None] - rc[None, :]).abs())
-                # Exclude only regions completely inside every query's local window (no wasted slots)
+                # Exclude only regions completely inside every query's W_max (or local_window) box
                 max_tok_dist = torch.where(dist == 0, r - 1, (dist + 1) * r - 1)
                 excluded = max_tok_dist <= rad
             else:
@@ -1027,11 +1187,27 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
         Pr = r * r
         Rh, Rw, Hp, Wp, tok_valid, reg_tok_idx, patch_to_reg, pr, pc, excluded = self._hier_meta(grid, q.device)
         R = Rh * Rw
+        dyn_loc = self._dynamic_local_enabled()
 
         q_p, k_p, v_p = q[:, :, P:], k[:, :, P:], v[:, :, P:]
         qI, kI, wI = self.indexer.project(x[:, P:].detach(), grid=grid)  # grad -> indexer only
 
         with torch.no_grad():
+            if dyn_loc:
+                w_max, win_idx, _, local_keep, spillover_valid, I_win = self._select_dynamic_local_window(
+                    qI, kI, wI, grid
+                )
+            elif self.store_attention and self.local_window > 0:
+                self.last_local_window_size = torch.full(
+                    (B, Np), self.local_window, dtype=torch.long, device=q.device
+                )
+                self.last_local_valid = self._window_valid(grid, self.local_window, q.device)[None].expand(
+                    B, -1, -1
+                )
+            else:
+                self.last_local_window_size = None
+                self.last_local_valid = None
+
             # ---- Level 1: 2D region routing -> candidate pool (B, Np, M) in O(R^2)
             qI_bar = self._pool_regions(qI.detach(), H_g, W_g, Rh, Rw, Hp, Wp, r, tok_valid)
             kI_bar = self._pool_regions(kI.detach(), H_g, W_g, Rh, Rw, Hp, Wp, r, tok_valid)
@@ -1049,17 +1225,25 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
             pool_tok_idx = cand_idx[:, patch_to_reg, :]  # (B, Np, M)
             pool_valid = cand_valid[:, patch_to_reg, :]  # (B, Np, M)
 
-            # Exact token-level local window exclusion (O(N * M), zero double-counting)
+            # Exact token-level exclusion of the W_max (or local_window) box from routed regions (zero overlap)
             if self.local_window > 0:
-                rad = self.local_window // 2
+                rad_excl = (w_max // 2) if dyn_loc else (self.local_window // 2)
                 dr = (pr[None, :, None] - pr[pool_tok_idx]).abs()
                 dc = (pc[None, :, None] - pc[pool_tok_idx]).abs()
-                pool_valid = pool_valid & ~((dr <= rad) & (dc <= rad))
+                pool_valid = pool_valid & ~((dr <= rad_excl) & (dc <= rad_excl))
 
-            # ---- Level 2: fine-grained Lightning Indexer inside candidate pool (O(N * M))
+            # ---- Level 2: fine-grained Lightning Indexer inside candidate pool (+ spillover outer rings)
             I_pool = self.indexer.scores_at(qI.detach(), kI.detach(), wI.detach(), pool_tok_idx).float()
             I_pool = I_pool.masked_fill(~pool_valid, float("-inf"))
-            k_eff = min(self.k_semantic, M)
+
+            if dyn_loc:
+                # Non-selected outer local rings (rad_i < cheb <= w_max // 2) spill over into the global pool
+                I_spill = I_win.masked_fill(~spillover_valid, float("-inf"))
+                win_idx_b = win_idx.unsqueeze(0).expand(B, -1, -1)
+                pool_tok_idx = torch.cat([win_idx_b, pool_tok_idx], dim=-1)  # (B, Np, W_max^2 + M)
+                I_pool = torch.cat([I_spill, I_pool], dim=-1)  # (B, Np, W_max^2 + M)
+
+            k_eff = min(self.k_semantic, pool_tok_idx.shape[-1])
             vals, sub_idx = I_pool.topk(k_eff, dim=-1)  # (B, Np, k_eff)
             sem_idx = torch.gather(pool_tok_idx, -1, sub_idx)  # (B, Np, k_eff)
             sem_valid = torch.isfinite(vals)
@@ -1084,7 +1268,11 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
         if P > 0:
             parts.append((q_p @ k[:, :, :P].transpose(-1, -2)) * self.scale)
         if self.local_window > 0:
-            logits_loc, v_win = self._local_logits(q_p, k_p, v_p, grid, self.local_window)
+            if dyn_loc:
+                logits_loc, v_win = self._local_logits(q_p, k_p, v_p, grid, w_max)
+                logits_loc = logits_loc.masked_fill(~local_keep[:, None], float("-inf"))
+            else:
+                logits_loc, v_win = self._local_logits(q_p, k_p, v_p, grid, self.local_window)
             parts.append(logits_loc)
         parts.append(logits_sem)
         sizes = [t.shape[-1] for t in parts]

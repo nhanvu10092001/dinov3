@@ -194,6 +194,113 @@ def test_indexer_dynamic_top_p(cls):
     assert m.indexer.wq.weight.grad is not None and m.indexer.wq.weight.grad.abs().sum() > 0
 
 
+@pytest.mark.parametrize("cls", [LightningIndexerAttention, HierarchicalIndexerAttention])
+@pytest.mark.parametrize("grid", [(8, 8), (9, 7)])
+def test_dynamic_local_window_with_spillover_equals_dense_when_all_covered(cls, grid):
+    """With dynamic concentric windows (3, 5, 7) and spillover to global pool, selecting all global
+    candidates must equal exact dense attention (every token in 7x7 is either in the chosen w_i x w_i
+    local window or spilled over into the global pool with zero double-counting)."""
+    kw = dict(
+        P=5,
+        k_semantic=10_000,
+        local_window=3,
+        dynamic_local_windows=(3, 5, 7),
+        dynamic_local_top_p=0.65,
+        indexer_use_rope=True,
+        store_attention=True,
+    )
+    if cls is HierarchicalIndexerAttention:
+        kw.update(region_size=2, topk_regions=10_000)
+    m = _make(cls, **kw)
+    x = torch.randn(2, 5 + grid[0] * grid[1], DIM)
+    rope = _rope(*grid)
+    y = m(x, rope=rope, grid_size=grid)
+    torch.testing.assert_close(y, _copy_dense(m)(x, rope=rope), rtol=1e-4, atol=1e-5)
+    # Every query chose a window in {3, 5, 7}
+    assert m.last_local_window_size is not None
+    assert set(m.last_local_window_size.unique().tolist()).issubset({3, 5, 7})
+
+
+@pytest.mark.parametrize("cls", [LightningIndexerAttention, HierarchicalIndexerAttention])
+def test_dynamic_local_window_thresholds_and_spillover_disjointness(cls):
+    """Verify threshold extremes (p->0 picks 3x3 and spills 5x5/7x7 rings to global; p=1.0 picks 7x7)
+    and verify that chosen local keys and selected semantic/global keys are 100% disjoint."""
+    grid = (8, 8)
+    Np = grid[0] * grid[1]
+    x = torch.randn(2, 1 + Np, DIM, requires_grad=True)
+    rope = _rope(*grid)
+
+    for p_loc, expected_w in [(1e-6, 3), (0.65, None), (1.0, 7)]:
+        kw = dict(
+            P=1,
+            k_semantic=16,
+            dynamic_top_p=0.5,
+            k_min=2,
+            local_window=3,
+            dynamic_local_windows=(3, 5, 7),
+            dynamic_local_top_p=p_loc,
+            indexer_use_rope=True,
+            store_attention=True,
+        )
+        if cls is HierarchicalIndexerAttention:
+            kw.update(region_size=2, topk_regions=6)
+        m = _make(cls, **kw).train()
+        xi = x.clone().detach().requires_grad_(True)
+        y = m(xi, rope=rope, grid_size=grid)
+        assert torch.isfinite(y).all()
+        if expected_w is not None:
+            assert (m.last_local_window_size == expected_w).all()
+
+        # Verify zero overlap between active local window tokens and selected semantic tokens
+        _, win_idx, _, _, _ = m._dynamic_window_meta(grid, x.device)  # (Np, 49)
+        local_valid = m.last_local_valid  # (B, Np, 49)
+        sem_idx = m.last_semantic_idx  # (B, Np, k_eff)
+        sem_valid = m.last_semantic_valid  # (B, Np, k_eff)
+        for b in range(2):
+            for q_idx in range(Np):
+                loc_set = set(win_idx[q_idx][local_valid[b, q_idx]].tolist())
+                sem_set = set(sem_idx[b, q_idx][sem_valid[b, q_idx]].tolist())
+                assert loc_set.isdisjoint(sem_set), f"Overlap at query {q_idx}: {loc_set & sem_set}"
+
+        y.sum().backward()
+        assert m.indexer.wq.weight.grad is not None and m.indexer.wq.weight.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("cls", [LightningIndexerAttention, HierarchicalIndexerAttention])
+def test_dynamic_local_window_auto_grows_beyond_7x7_across_resolutions(cls):
+    """When `dynamic_local_windows=None` and `dynamic_local_top_p` is set, the candidate concentric
+    windows automatically grow (3, 5, 7, 9, 11, ...) with the resolution grid (not capped at 7x7)."""
+    kw = dict(
+        P=1,
+        k_semantic=16,
+        dynamic_top_p=0.5,
+        local_window=3,
+        dynamic_local_windows=None,
+        dynamic_local_top_p=0.85,
+        dynamic_local_max_ratio=0.5,
+        indexer_use_rope=True,
+        store_attention=True,
+    )
+    if cls is HierarchicalIndexerAttention:
+        kw.update(region_size=2, topk_regions=6)
+    m = _make(cls, **kw)
+
+    # At 6x6 grid -> (3,), at 14x14 -> (3, 5, 7), at 22x22 -> (3, 5, 7, 9, 11)
+    assert m._resolve_dynamic_windows((6, 6)) == (3,)
+    assert m._resolve_dynamic_windows((14, 14)) == (3, 5, 7)
+    assert m._resolve_dynamic_windows((22, 22)) == (3, 5, 7, 9, 11)
+
+    grid = (22, 22)
+    Np = grid[0] * grid[1]
+    x = torch.randn(1, 1 + Np, DIM)
+    y = m(x, rope=_rope(*grid), grid_size=grid)
+    assert torch.isfinite(y).all()
+    chosen_sizes = set(m.last_local_window_size.unique().tolist())
+    assert chosen_sizes.issubset({3, 5, 7, 9, 11})
+    # With p=0.85 over 11x11 (121 tokens), queries naturally expand beyond 7x7 to 9x9 or 11x11
+    assert any(w > 7 for w in chosen_sizes), f"Expected windows > 7x7 on 22x22 grid, got {chosen_sizes}"
+
+
 def test_s3_dense_mode_equals_dense():
     m = _make(SpatialSemanticAttention, P=1, sparse_mode="dense")
     x = torch.randn(2, 1 + 36, DIM)

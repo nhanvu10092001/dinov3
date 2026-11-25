@@ -21,6 +21,9 @@ student:
     dynamic_top_p: 0.5      # Dynamically select smallest top-k tokens per query with cumulative prob > 0.5
     k_min: 1                # Minimum valid tokens kept per query
     local_window: 3         # 0 disables the local window branch
+    dynamic_local_windows: null       # null = auto-grow odd windows (3x3, 5x5, 7x7, 9x9, 11x11, ...) with resolution
+    dynamic_local_top_p: 0.7          # Smallest concentric window w_i with local mass >= 0.7; outer rings spill over to global pool
+    dynamic_local_max_ratio: 0.5      # Max window radius scales with 0.5 * min(H_g, W_g) across multi-scale inference
     indexer_heads: 2
     indexer_dim: 16
     indexer_use_rope: true
