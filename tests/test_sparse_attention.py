@@ -28,7 +28,7 @@ ALL_CLASSES = {
     "multiscale_window": (MultiScale2DWindowAttention, dict(head_window_sizes=(3, 5, -1, -1))),
     "region_routing": (RegionRoutingAttention, dict(region_size=2, topk_regions=3)),
     "lightning_indexer": (LightningIndexerAttention, dict(dynamic_top_p=0.5)),
-    "hierarchical_indexer": (HierarchicalIndexerAttention, dict(region_size=2, topk_regions=4, dynamic_top_p=0.5)),
+    "hierarchical_indexer": (HierarchicalIndexerAttention, dict(region_size=2, region_top_p=0.5, dynamic_top_p=0.5)),
 }
 
 
@@ -123,13 +123,46 @@ def test_hierarchical_equals_dense_when_all_covered(grid, local_window):
         HierarchicalIndexerAttention,
         P=5,
         region_size=2,
-        topk_regions=10_000,
+        topk_regions=None,
+        region_top_p=1.0,
+        k_semantic=None,
         dynamic_top_p=1.0,
         local_window=local_window,
     )
     x = torch.randn(2, 5 + grid[0] * grid[1], DIM)
     rope = _rope(*grid)
     torch.testing.assert_close(m(x, rope=rope, grid_size=grid), _copy_dense(m)(x, rope=rope), rtol=1e-4, atol=1e-5)
+
+
+def test_hierarchical_two_level_dynamic_top_p_unbounded():
+    """Verify Level-1 region Dynamic Top-p (topk_regions=None) and Level-2 token Dynamic Top-p (k_semantic=None)
+    dynamically adapt candidate pool size and selected semantic token count without fixed caps."""
+    grid = (10, 10)
+    m = _make(
+        HierarchicalIndexerAttention,
+        P=1,
+        region_size=2,
+        topk_regions=None,
+        region_top_p=0.6,
+        k_semantic=None,
+        dynamic_top_p=0.5,
+        local_window=3,
+        dynamic_local_windows=(3, 5, 7),
+        dynamic_local_top_p=0.7,
+        indexer_use_rope=True,
+        store_attention=True,
+    ).train()
+    x = torch.randn(2, 1 + 100, DIM, requires_grad=True)
+    rope = _rope(*grid)
+    y = m(x, rope=rope, grid_size=grid)
+    assert y.shape == x.shape and torch.isfinite(y).all()
+    assert m.last_dynamic_regions is not None and m.last_dynamic_regions.shape == (2, 25)
+    assert (m.last_dynamic_regions >= 1).all()
+    assert m.last_route_idx.shape[-1] == int(m.last_dynamic_regions.max().item())
+    assert m.last_dynamic_k is not None and m.last_dynamic_k.shape == (2, 100)
+    assert m.last_semantic_idx.shape[-1] == int(m.last_dynamic_k.max().item())
+    y.sum().backward()
+    assert m.indexer.wq.weight.grad is not None and m.indexer.wq.weight.grad.abs().sum() > 0
 
 
 def test_hierarchical_tiny_grid_all_local_no_nan():

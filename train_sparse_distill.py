@@ -110,7 +110,8 @@ def main():
     )
     parser.add_argument("--output-dir", type=str, default="/Users/si/Documents/Study/DINOv3/checkpoints")
     parser.add_argument("--region-size", type=int, default=2)
-    parser.add_argument("--topk-regions", type=int, default=8)
+    parser.add_argument("--topk-regions", type=int, default=None)
+    parser.add_argument("--region-top-p", type=float, default=0.5)
     parser.add_argument("--dynamic-top-p", type=float, default=0.5)
     parser.add_argument("--k-min", type=int, default=1)
     parser.add_argument("--local-window", type=int, default=3)
@@ -180,6 +181,7 @@ def main():
     attn_kwargs = dict(
         region_size=args.region_size,
         topk_regions=args.topk_regions,
+        region_top_p=args.region_top_p,
         dynamic_top_p=args.dynamic_top_p,
         k_min=args.k_min,
         local_window=args.local_window,

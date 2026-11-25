@@ -241,7 +241,8 @@ def main():
     parser.add_argument("--output-dir", type=str, default="/Users/si/Documents/Study/DINOv3/checkpoints")
     parser.add_argument("--attn-type", type=str, default="hierarchical_indexer", choices=["hierarchical_indexer", "lightning_indexer"])
     parser.add_argument("--region-size", type=int, default=2)
-    parser.add_argument("--topk-regions", type=int, default=8)
+    parser.add_argument("--topk-regions", type=int, default=None)
+    parser.add_argument("--region-top-p", type=float, default=0.5)
     parser.add_argument("--dynamic-top-p", type=float, default=0.5, help="Dynamically select smallest top-k tokens per query with cumulative prob > p (e.g. 0.5)")
     parser.add_argument("--k-min", type=int, default=1, help="Minimum tokens kept per query when dynamic_top_p is set")
     parser.add_argument("--local-window", type=int, default=3)
@@ -318,7 +319,11 @@ def main():
         indexer_loss_weight=1.0,
     )
     if args.attn_type == "hierarchical_indexer":
-        attn_kwargs.update(region_size=args.region_size, topk_regions=args.topk_regions)
+        attn_kwargs.update(
+            region_size=args.region_size,
+            topk_regions=args.topk_regions,
+            region_top_p=args.region_top_p,
+        )
 
     sparse_layers = list(range(args.dense_first_blocks, 12)) if args.dense_first_blocks > 0 else None
     model = load_pretrained_dinov3_vits16(args.attn_type, attn_kwargs, sparse_layers=sparse_layers).to(device)

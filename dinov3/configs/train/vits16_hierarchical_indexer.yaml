@@ -3,8 +3,13 @@
 # fine-grained token selection inside the pool (O(N * M)) — no N x N matrix in sparse mode.
 # Merged on top of dinov3/configs/ssl_default_config.yaml - only overrides are listed here.
 #
-# Per patch query, keys = prefix (CLS + 4 storage) + 3x3 local window + top-16 tokens chosen by
-# the indexer from the candidate pool of top-8 2x2 regions (32 candidate tokens).
+# Per patch query, keys = prefix (CLS + 4 storage) + dynamic local w_i x w_i window + tokens selected
+# via 2-level Dynamic Top-p:
+#   Level 1 (2x2 Region Routing): selects regions dynamically with cumulative region probability >= region_top_p
+#     (no fixed topk_regions cap) and keeps all 4 tokens of each selected region in the candidate pool
+#     (plus spillover outer rings from the dynamic local window).
+#   Level 2 (Token Selection): selects tokens from the candidate pool with cumulative probability >= dynamic_top_p
+#     (no fixed k_semantic cap).
 #   iterations [0, indexer_warmup_iters): dense attention, indexer distilled from the dense map
 #   iterations [indexer_warmup_iters, ...): sparse attention, KL on the selected keys only
 student:
@@ -15,9 +20,11 @@ student:
   layerscale: 1.0e-05
   attn_type: hierarchical_indexer
   attn_kwargs:
-    region_size: 2          # r: Level 1 groups patches into r x r regions
-    topk_regions: 8         # Level 1 candidate pool size M = topk_regions * r^2 = 32
-    dynamic_top_p: 0.5      # Dynamically select smallest top-k tokens per query with cumulative prob > 0.5
+    region_size: 2          # r: Level 1 groups patches into r x r (2x2) regions
+    topk_regions: null      # null = no fixed top-k region cap; select regions dynamically via region_top_p
+    region_top_p: 0.5       # Level 1 Dynamic Top-p over 2x2 regions (all tokens of kept regions enter candidate pool)
+    k_semantic: null        # null = no fixed semantic token cap; select tokens dynamically via dynamic_top_p
+    dynamic_top_p: 0.5      # Level 2 Dynamic Top-p over candidate pool tokens (keep smallest prefix with mass >= 0.5)
     k_min: 1                # Minimum valid tokens kept per query
     local_window: 3         # 0 disables the local window branch
     dynamic_local_windows: null       # null = auto-grow odd windows (3x3, 5x5, 7x7, 9x9, 11x11, ...) with resolution

@@ -149,13 +149,13 @@ cách tính loss, tương thích compile / FSDP / checkpointing:
 Input và target đều detach ⇒ loss **chỉ cập nhật indexer**.
 Lịch: `[0, indexer_warmup_iters)` → `dense_distill`, sau đó → `sparse` (điều khiển trong `train.py` qua `set_indexer_mode`).
 
-### 4.5 Method C — Hierarchical Indexer Attention + 2D RoPE + Dynamic Top-$p$
+### 4.5 Method C — Hierarchical Indexer Attention + 2D RoPE + 2-Level Dynamic Top-$p$
 
-Kết hợp ưu điểm của **Method A (Region Routing)** và **Method B (Lightning Indexer)**:
-1. **Level 1 (Coarse 2D Region Routing — $\mathcal{O}(R^2)$)**: Gom patch thành các region $r \times r$ ($R = \lceil H/r \rceil \cdot \lceil W/r \rceil$) và chọn `topk_regions` vùng ứng viên cho mỗi vùng (tạo candidate pool $M = \text{topk\_regions} \times r^2$ token, loại bỏ hoàn toàn bước chấm điểm $N \times N$ của indexer).
+Kết hợp ưu điểm của **2D Region Routing** và **Lightning Indexer** hoàn toàn dựa trên **Dynamic Top-$p$** (không giới hạn cố định `topk_regions` hay `k_semantic`):
+1. **Level 1 (Coarse 2D Region Routing với Dynamic Top-$p$ — $\mathcal{O}(R^2)$)**: Gom patch thành các region $2 \times 2$ ($R = \lceil H/2 \rceil \cdot \lceil W/2 \rceil$, mỗi region $4$ tokens), dùng Indexer chấm điểm tương đồng mức region và chọn tập con các vùng có tổng xác suất tích lũy $\ge p_{\text{region}}$ (`region_top_p=0.5`, `topk_regions=None`). Toàn bộ 4 tokens của mỗi vùng được chọn (cùng với các vòng spillover từ cửa sổ cục bộ động `dynamic_local_top_p=0.7`) được giữ lại đưa vào Candidate Pool.
 2. **Level 2 (Fine-grained Lightning Indexer với 2D RoPE + Dynamic Top-$p$ — $\mathcal{O}(N \cdot M)$)**:
-   - Indexer tích hợp **DINOv3 2D Axial RoPE** (`indexer_use_rope=True, indexer_rope_base=100.0`) chỉ chấm điểm các token nằm trong candidate pool $M$.
-   - **Dynamic Top-$p$ (`dynamic_top_p=0.5`, `k_min=1`)**: Thay vì cố định $K$ cho mọi query, tự động giữ tập con nhỏ nhất các semantic key trong top-$k_{\max}$ có tổng xác suất tích lũy $\ge p$ (trung bình $\bar{k} \approx 8.9$ key/query ở 224px).
+   - Indexer tích hợp **DINOv3 2D Axial RoPE** (`indexer_use_rope=True, indexer_rope_base=100.0`) chỉ chấm điểm các token nằm trong Candidate Pool.
+   - **Dynamic Top-$p$ (`dynamic_top_p=0.5`, `k_semantic=None`, `k_min=1`)**: Không giới hạn cứng số lượng token $K$; tự động lấy tập con nhỏ nhất các semantic key trong Candidate Pool có tổng xác suất tích lũy $\ge p$.
 3. **Kiến trúc Hybrid (`sparse_layers: [1..11]`)**: Giữ Block 0 là Dense (`SelfAttention`) vì attention tầng đầu tập trung cục bộ/entropy thấp, áp dụng `HierarchicalIndexerAttention` cho các Block 1..11.
 
 ---
@@ -201,10 +201,15 @@ indexer_warmup_iters: 5000
 attn_type: hierarchical_indexer
 attn_kwargs:
   region_size: 2
-  topk_regions: 8
+  topk_regions: null
+  region_top_p: 0.5
+  k_semantic: null
   dynamic_top_p: 0.5
   k_min: 1
   local_window: 3
+  dynamic_local_windows: null
+  dynamic_local_top_p: 0.7
+  dynamic_local_max_ratio: 0.5
   indexer_heads: 2
   indexer_dim: 16
   indexer_use_rope: true

@@ -61,14 +61,15 @@ def _masked_softmax(logits: Tensor, out_dtype: torch.dtype) -> Tensor:
 
 def _rowdot(q: Tensor, keys: Tensor) -> Tensor:
     """Per-query dot products with a per-query key set.
-    q: (..., d), keys: (..., S, d) -> (..., S). Broadcast-multiply + sum is much faster than a
-    batched (1 x d) @ (d x S) matmul (tiny GEMMs), forward and backward."""
-    return (q.unsqueeze(-2) * keys).sum(-1)
+    q: (..., d), keys: (..., S, d) -> (..., S). Uses matmul (..., S, d) @ (..., d, 1) to avoid
+    materialising a huge (..., S, d) elementwise product buffer at high resolution."""
+    return torch.matmul(keys, q.unsqueeze(-1)).squeeze(-1)
 
 
 def _rowmix(attn: Tensor, values: Tensor) -> Tensor:
-    """attn: (..., S), values: (..., S, d) -> (..., d)."""
-    return (attn.unsqueeze(-1) * values).sum(-2)
+    """attn: (..., S), values: (..., S, d) -> (..., d). Uses matmul (..., 1, S) @ (..., S, d) to avoid
+    materialising a huge (..., S, d) elementwise product buffer at high resolution."""
+    return torch.matmul(attn.unsqueeze(-2), values).squeeze(-2)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -211,14 +212,38 @@ class _SparseSelfAttentionBase(SelfAttention):
             unf = F.unfold(t2, kernel_size=w, padding=w // 2)  # (B*h, d*w*w, Np)
         return unf.view(B, h, d, w * w, Np).permute(0, 1, 4, 3, 2)
 
-    def _local_logits(self, q_p: Tensor, k_p: Tensor, v_p: Tensor, grid: GridSize, w: int):
-        """Returns (logits (B,h,Np,w*w) masked, v_win (B,h,Np,w*w,d))."""
-        k_win = self._unfold_window(k_p, grid, w)
-        v_win = self._unfold_window(v_p, grid, w)
-        logits = _rowdot(q_p, k_win) * self.scale
+    def _local_logits(self, q_p: Tensor, k_p: Tensor, grid: GridSize, w: int) -> Tensor:
+        """Returns local window logits (B, h, Np, w*w) masked for boundary positions.
+        When B*h*Np*(w*w)*d is large, processes heads one by one to bound peak unfold memory."""
+        B, h, Np, d = q_p.shape
         valid = self._window_valid(grid, w, q_p.device)
-        logits = logits.masked_fill(~valid, float("-inf"))
-        return logits, v_win
+        if B * h * Np * w * w * d > 16_000_000 and h > 1:
+            logits = q_p.new_empty((B, h, Np, w * w))
+            for hi in range(h):
+                k_w = self._unfold_window(k_p[:, hi : hi + 1], grid, w)
+                lg = _rowdot(q_p[:, hi : hi + 1], k_w) * self.scale
+                del k_w
+                logits[:, hi : hi + 1] = lg.masked_fill(~valid, float("-inf"))
+            return logits
+        k_win = self._unfold_window(k_p, grid, w)
+        logits = _rowdot(q_p, k_win) * self.scale
+        del k_win
+        return logits.masked_fill(~valid, float("-inf"))
+
+    def _local_mix(self, a_loc: Tensor, v_p: Tensor, grid: GridSize, w: int) -> Tensor:
+        """Mixes local window attention weights `a_loc` (B, h, Np, w*w) with unfolded values `v_p`."""
+        B, h, Np, d = v_p.shape
+        if B * h * Np * w * w * d > 16_000_000 and h > 1:
+            out = v_p.new_empty((B, h, Np, d))
+            for hi in range(h):
+                v_w = self._unfold_window(v_p[:, hi : hi + 1], grid, w)
+                out[:, hi : hi + 1] = _rowmix(a_loc[:, hi : hi + 1], v_w)
+                del v_w
+            return out
+        v_win = self._unfold_window(v_p, grid, w)
+        out = _rowmix(a_loc, v_win)
+        del v_win
+        return out
 
     def _chebyshev_local_mask(self, grid: GridSize, radius: int, device) -> Tensor:
         """(Np, Np) bool: True where |dr| <= radius and |dc| <= radius."""
@@ -409,15 +434,15 @@ class MultiScale2DWindowAttention(_SparseSelfAttentionBase):
             if w <= 0 or (w >= H_g and w >= W_g):
                 out[:, hs] = F.scaled_dot_product_attention(q_g, k[:, hs], v[:, hs]).to(out.dtype)
                 continue
-            logits_loc, v_win = self._local_logits(q_g, k_p[:, hs], v_p[:, hs], grid, w)
+            logits_loc = self._local_logits(q_g, k_p[:, hs], grid, w)
             if P > 0 and self.cls_bidirectional:
                 logits_pre = (q_g @ k[:, hs, :P].transpose(-1, -2)) * self.scale  # (B,hg,Np,P)
                 attn = _masked_softmax(torch.cat([logits_pre, logits_loc], dim=-1), v.dtype)
                 a_pre, a_loc = attn[..., :P], attn[..., P:]
-                y = a_pre @ v[:, hs, :P] + _rowmix(a_loc, v_win)
+                y = a_pre @ v[:, hs, :P] + self._local_mix(a_loc, v_p[:, hs], grid, w)
             else:
                 a_loc = _masked_softmax(logits_loc, v.dtype)
-                y = _rowmix(a_loc, v_win)
+                y = self._local_mix(a_loc, v_p[:, hs], grid, w)
             out[:, hs] = y.to(out.dtype)
         return out
 
@@ -547,7 +572,7 @@ class RegionRoutingAttention(_SparseSelfAttentionBase):
         if P > 0:
             parts.append((q_p @ k[:, :, :P].transpose(-1, -2)) * self.scale)  # (B,h,Np,P)
         if self.local_window > 0:
-            logits_loc, v_win = self._local_logits(q_p, k_p, v_p, grid, self.local_window)
+            logits_loc = self._local_logits(q_p, k_p, grid, self.local_window)
             parts.append(logits_loc)
         parts.append(logits_route)
         sizes = [t.shape[-1] for t in parts]
@@ -558,7 +583,7 @@ class RegionRoutingAttention(_SparseSelfAttentionBase):
         out = from_reg(to_reg(a_route) @ v_sel)  # (B,h,Np,d)
         if self.local_window > 0:
             a_loc = chunks.pop()
-            out = out + _rowmix(a_loc, v_win)
+            out = out + self._local_mix(a_loc, v_p, grid, self.local_window)
         if P > 0:
             out = out + chunks.pop() @ v[:, :, :P]
         return out
@@ -986,10 +1011,10 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
             parts.append((q_p @ k[:, :, :P].transpose(-1, -2)) * self.scale)
         if self.local_window > 0:
             if dyn_loc:
-                logits_loc, v_win = self._local_logits(q_p, k_p, v_p, grid, w_max)
+                logits_loc = self._local_logits(q_p, k_p, grid, w_max)
                 logits_loc = logits_loc.masked_fill(~local_keep[:, None], float("-inf"))
             else:
-                logits_loc, v_win = self._local_logits(q_p, k_p, v_p, grid, self.local_window)
+                logits_loc = self._local_logits(q_p, k_p, grid, self.local_window)
             parts.append(logits_loc)
         parts.append(logits_sem)
         sizes = [t.shape[-1] for t in parts]
@@ -1000,7 +1025,8 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
         out = _rowmix(a_sem, v_sem)
         if self.local_window > 0:
             a_loc = chunks.pop()
-            out = out + _rowmix(a_loc, v_win)
+            eff_w = w_max if dyn_loc else self.local_window
+            out = out + self._local_mix(a_loc, v_p, grid, eff_w)
         if P > 0:
             out = out + chunks.pop() @ v[:, :, :P]
 
@@ -1056,18 +1082,19 @@ class LightningIndexerAttention(_SparseSelfAttentionBase):
 # --------------------------------------------------------------------------------------------------
 class HierarchicalIndexerAttention(LightningIndexerAttention):
     """
-    Hierarchical 2D Indexer Attention (BiFormer 2D region routing + DeepSeek Lightning Indexer).
+    Hierarchical 2D Indexer Attention (BiFormer 2D region pool + DeepSeek Lightning Indexer).
 
-    Eliminates the O(N^2) all-pairs indexer scoring in `sparse` mode via two levels:
+    Eliminates the O(N^2) all-pairs indexer scoring in `sparse` mode via two levels of Dynamic Top-p:
       Level 1 (Region, O(R^2)):
         Pool indexer projections (q^I, k^I, w^I) over r x r 2D regions (R = ceil(H/r)*ceil(W/r)),
-        score region pairs with `LightningIndexer.scores` (R x R), and select top-`topk_regions`
-        regions per query region to form a candidate pool of M = topk_regions * r^2 tokens.
+        score region pairs with `LightningIndexer.scores` (R x R), and select regions dynamically
+        whose cumulative region probability exceeds `region_top_p` (defaults to `dynamic_top_p` when
+        `topk_regions is None`) to form a candidate pool of all tokens in the selected regions.
       Level 2 (Token, O(N * M)):
-        Run `LightningIndexer.scores_at` only on the M candidate tokens per query (excluding the
-        exact w x w local window so no key is counted twice), and pick top-`k_semantic` tokens
-        (or dynamically truncate the smallest prefix whose cumulative indexer probability exceeds
-        `dynamic_top_p`, e.g. 0.5).
+        Run `LightningIndexer.scores_at` only on the candidate pool tokens per query (excluding the
+        exact w x w local window so no key is counted twice), and dynamically select the smallest
+        prefix of sorted pool tokens whose cumulative indexer probability exceeds `dynamic_top_p`
+        (without any fixed `k_semantic` cap when `k_semantic is None`).
         When `dynamic_local_top_p` is set, each query dynamically selects its concentric local
         window w_i in `dynamic_local_windows` (e.g. (3, 5, 7)), and the non-selected outer rings
         inside W_max x W_max spill over into the Level-2 global/semantic candidate pool so they
@@ -1093,7 +1120,8 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
         num_prefix_tokens: int = 1,
         store_attention: bool = False,
         region_size: int = 2,
-        topk_regions: int = 8,
+        topk_regions: Optional[int] = None,
+        region_top_p: Optional[float] = None,
         k_semantic: Optional[int] = None,
         dynamic_top_p: Optional[float] = 0.5,
         k_min: int = 1,
@@ -1135,10 +1163,15 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
             indexer_loss_weight=indexer_loss_weight,
             indexer_mode=indexer_mode,
         )
-        assert region_size >= 1 and topk_regions >= 1
+        assert region_size >= 1
+        assert topk_regions is None or topk_regions >= 1
+        assert region_top_p is None or (0.0 < region_top_p <= 1.0), "region_top_p must be in (0, 1] or None"
         self.region_size = region_size
         self.topk_regions = topk_regions
+        self.region_top_p = region_top_p
         self.last_route_idx: Optional[Tensor] = None
+        self.last_route_valid: Optional[Tensor] = None
+        self.last_dynamic_regions: Optional[Tensor] = None
 
     def _hier_meta(self, grid: GridSize, device):
         dyn_loc = self._dynamic_local_enabled()
@@ -1228,13 +1261,146 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
             wI_bar = self._pool_regions(wI.detach(), H_g, W_g, Rh, Rw, Hp, Wp, r, tok_valid)
             adj = self.indexer.scores(qI_bar, kI_bar, wI_bar).float()  # (B, R, R)
             adj = adj.masked_fill(excluded, float("-inf"))
-            k_reg_eff = min(self.topk_regions, R)
-            reg_vals, reg_idx = adj.topk(k_reg_eff, dim=-1)  # (B, R, k_reg_eff)
+
+            eff_reg_top_p = self.region_top_p if self.region_top_p is not None else self.dynamic_top_p
+            if self.topk_regions is not None and self.topk_regions < R:
+                k_reg_cap = min(self.topk_regions, R)
+                reg_vals, reg_idx = adj.topk(k_reg_cap, dim=-1)  # (B, R, k_reg_cap)
+            else:
+                reg_vals, reg_idx = adj.sort(dim=-1, descending=True)  # (B, R, R)
             reg_valid = torch.isfinite(reg_vals)
+
+            if self.topk_regions is None and eff_reg_top_p is not None and eff_reg_top_p < 1.0:
+                reg_lse = adj.logsumexp(dim=-1, keepdim=True)
+                reg_probs = torch.where(reg_valid, (reg_vals - reg_lse).exp(), torch.zeros_like(reg_vals))
+                reg_csum = reg_probs.cumsum(dim=-1)
+                reg_prev_csum = reg_csum - reg_probs
+                reg_pos = torch.arange(reg_vals.shape[-1], device=reg_vals.device)
+                reg_valid = reg_valid & ((reg_pos < 1) | (reg_prev_csum < eff_reg_top_p))
+                compiling = getattr(torch, "compiler", None) is not None and torch.compiler.is_compiling()
+                if not compiling:
+                    k_reg_eff = max(1, int(reg_valid.sum(dim=-1).max().item()))
+                    reg_vals = reg_vals[..., :k_reg_eff]
+                    reg_idx = reg_idx[..., :k_reg_eff]
+                    reg_valid = reg_valid[..., :k_reg_eff]
+                else:
+                    k_reg_eff = reg_vals.shape[-1]
+            else:
+                k_reg_eff = reg_vals.shape[-1]
+
+            if self.store_attention:
+                self.last_dynamic_regions = reg_valid.sum(dim=-1).detach()
+                self.last_route_valid = reg_valid.detach()
+            else:
+                self.last_dynamic_regions = None
+                self.last_route_valid = None
 
             M = k_reg_eff * Pr
             cand_idx = reg_tok_idx[reg_idx].reshape(B, R, M)  # (B, R, M)
             cand_valid = (reg_valid[..., None] & tok_valid[reg_idx]).reshape(B, R, M)
+
+            # ---- Fused query-chunked Level-2 scoring + Dynamic Top-p + Gather/Softmax/Mix for large grids
+            # When B * Np * (M + W_max^2) is large and we are in inference mode (no aux loss),
+            # process queries in chunks of `q_chunk` from Level-2 scoring all the way to attention output `out`
+            # without ever allocating full-image (B, Np, M) or (B, Np, k_eff) index tensors in GPU VRAM!
+            pool_width_est = M + (w_max * w_max if dyn_loc else 0)
+            if not self._aux_enabled() and B * Np * pool_width_est > 4_000_000:
+                self.last_route_idx = reg_idx.detach().cpu() if self.store_attention else None
+                eff_w = (w_max if dyn_loc else self.local_window) if self.local_window > 0 else 0
+                if self.local_window > 0:
+                    logits_loc_full = self._local_logits(q_p, k_p, grid, eff_w)
+                    if dyn_loc:
+                        logits_loc_full = logits_loc_full.masked_fill(~local_keep[:, None], float("-inf"))
+                else:
+                    logits_loc_full = None
+
+                out = v_p.new_empty((B, h, Np, d))
+                dyn_k_full = torch.empty((B, Np), dtype=torch.long, device=q.device) if self.store_attention else None
+                q_chunk = max(64, min(512, 4_000_000 // max(1, B * pool_width_est)))
+
+                for s in range(0, Np, q_chunk):
+                    e = min(s + q_chunk, Np)
+                    p_reg_c = patch_to_reg[s:e]
+                    p_tok_c = cand_idx[:, p_reg_c, :]  # (B, e-s, M)
+                    p_val_c = cand_valid[:, p_reg_c, :]  # (B, e-s, M)
+                    if self.local_window > 0:
+                        rad_excl = (w_max // 2) if dyn_loc else (self.local_window // 2)
+                        dr = (pr[None, s:e, None] - pr[p_tok_c]).abs()
+                        dc = (pc[None, s:e, None] - pc[p_tok_c]).abs()
+                        p_val_c = p_val_c & ~((dr <= rad_excl) & (dc <= rad_excl))
+                    ic = self.indexer.scores_at(
+                        qI[:, s:e].detach(), kI.detach(), wI[:, s:e].detach(), p_tok_c
+                    ).float()
+                    ic = ic.masked_fill(~p_val_c, float("-inf"))
+                    if dyn_loc:
+                        i_sp_c = I_win[:, s:e].masked_fill(~spillover_valid[:, s:e], float("-inf"))
+                        w_idx_c = win_idx[s:e].unsqueeze(0).expand(B, -1, -1)
+                        p_tok_c = torch.cat([w_idx_c, p_tok_c], dim=-1)
+                        ic = torch.cat([i_sp_c, ic], dim=-1)
+                    if self.k_semantic is not None and self.k_semantic < p_tok_c.shape[-1]:
+                        v_c, sub_c = ic.topk(self.k_semantic, dim=-1)
+                    else:
+                        v_c, sub_c = ic.sort(dim=-1, descending=True)
+                    s_idx_c = torch.gather(p_tok_c, -1, sub_c)
+                    s_val_c = torch.isfinite(v_c)
+                    if self.dynamic_top_p is not None and self.dynamic_top_p < 1.0:
+                        lse_c = ic.logsumexp(dim=-1, keepdim=True)
+                    else:
+                        lse_c = v_c.new_zeros(B, e - s, 1)
+                    del p_tok_c, p_val_c, ic, sub_c
+                    s_val_c = self._apply_dynamic_top_p(v_c, lse_c, s_val_c)
+                    del v_c, lse_c
+                    if dyn_k_full is not None:
+                        dyn_k_full[:, s:e] = s_val_c.sum(dim=-1)
+                    k_c = max(1, int(s_val_c.sum(dim=-1).max().item())) if (
+                        self.k_semantic is None and self.dynamic_top_p is not None and self.dynamic_top_p < 1.0
+                    ) else s_val_c.shape[-1]
+                    s_idx_c = s_idx_c[..., :k_c]
+                    s_val_c = s_val_c[..., :k_c]
+
+                    # Gather & compute attention immediately for chunk [s:e] with local width k_c
+                    q_c = q_p[:, :, s:e]
+                    parts_c = []
+                    if P > 0:
+                        parts_c.append((q_c @ k[:, :, :P].transpose(-1, -2)) * self.scale)
+                    if logits_loc_full is not None:
+                        parts_c.append(logits_loc_full[:, :, s:e])
+                    lg_sem_c = q_c.new_empty((B, h, e - s, k_c))
+                    g_idx_c = s_idx_c.reshape(B, (e - s) * k_c, 1).expand(B, (e - s) * k_c, d)
+                    for hi in range(h):
+                        k_h = torch.gather(k_p[:, hi], 1, g_idx_c).view(B, e - s, k_c, d)
+                        lg_sem_c[:, hi] = _rowdot(q_c[:, hi], k_h) * self.scale
+                        del k_h
+                    lg_sem_c = lg_sem_c.masked_fill(~s_val_c[:, None], float("-inf"))
+                    parts_c.append(lg_sem_c)
+                    sizes_c = [t.shape[-1] for t in parts_c]
+                    attn_c = _masked_softmax(torch.cat(parts_c, dim=-1), v.dtype)
+                    del parts_c, lg_sem_c, s_idx_c, s_val_c
+                    chunks_c = list(torch.split(attn_c, sizes_c, dim=-1))
+                    del attn_c
+                    a_sem_c = chunks_c.pop()
+                    out_c = v_p.new_empty((B, h, e - s, d))
+                    for hi in range(h):
+                        v_h = torch.gather(v_p[:, hi], 1, g_idx_c).view(B, e - s, k_c, d)
+                        out_c[:, hi] = _rowmix(a_sem_c[:, hi], v_h)
+                        del v_h
+                    del a_sem_c, g_idx_c
+                    if logits_loc_full is not None:
+                        logits_loc_full[:, :, s:e] = chunks_c.pop()
+                    if P > 0:
+                        out_c = out_c + chunks_c.pop() @ v[:, :, :P]
+                    out[:, :, s:e] = out_c
+                    del out_c, chunks_c
+
+                del cand_idx, cand_valid
+                if logits_loc_full is not None:
+                    out = out + self._local_mix(logits_loc_full.to(v.dtype), v_p, grid, eff_w)
+                    del logits_loc_full
+                if self.store_attention:
+                    self.last_dynamic_k = dyn_k_full.detach()
+                    self.last_semantic_idx = None
+                    self.last_semantic_valid = None
+                return out
 
             pool_tok_idx = cand_idx[:, patch_to_reg, :]  # (B, Np, M)
             pool_valid = cand_valid[:, patch_to_reg, :]  # (B, Np, M)
@@ -1246,7 +1412,6 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
                 dc = (pc[None, :, None] - pc[pool_tok_idx]).abs()
                 pool_valid = pool_valid & ~((dr <= rad_excl) & (dc <= rad_excl))
 
-            # ---- Level 2: fine-grained Lightning Indexer inside candidate pool (+ spillover outer rings)
             I_pool = self.indexer.scores_at(qI.detach(), kI.detach(), wI.detach(), pool_tok_idx).float()
             I_pool = I_pool.masked_fill(~pool_valid, float("-inf"))
 
@@ -1285,10 +1450,24 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
         self.last_semantic_valid = sem_valid.detach() if self.store_attention else None
 
         # ---- gather semantic keys / values (shared selection for all heads)
-        g_idx = sem_idx.reshape(B, 1, Np * k_eff, 1).expand(B, h, Np * k_eff, d)
-        k_sem = torch.gather(k_p, 2, g_idx).reshape(B, h, Np, k_eff, d)
-        v_sem = torch.gather(v_p, 2, g_idx).reshape(B, h, Np, k_eff, d)
-        logits_sem = _rowdot(q_p, k_sem) * self.scale  # (B, h, Np, k_eff)
+        if B * h * Np * k_eff * d > 16_000_000 and h > 1:
+            logits_sem = q_p.new_empty((B, h, Np, k_eff))
+            q_chunk_g = max(64, 4_000_000 // max(1, B * k_eff * d))
+            for s in range(0, Np, q_chunk_g):
+                e = min(s + q_chunk_g, Np)
+                g_idx_c = sem_idx[:, s:e].reshape(B, (e - s) * k_eff, 1).expand(B, (e - s) * k_eff, d)
+                for hi in range(h):
+                    k_h = torch.gather(k_p[:, hi], 1, g_idx_c).view(B, e - s, k_eff, d)
+                    logits_sem[:, hi, s:e] = _rowdot(q_p[:, hi, s:e], k_h) * self.scale
+                    del k_h
+                del g_idx_c
+        else:
+            k_p_flat = k_p.permute(0, 2, 1, 3).reshape(B, Np, h * d)
+            g_idx = sem_idx.reshape(B, Np * k_eff, 1).expand(B, Np * k_eff, h * d)
+            k_sem = torch.gather(k_p_flat, 1, g_idx).view(B, Np, k_eff, h, d).permute(0, 3, 1, 2, 4)
+            del k_p_flat, g_idx
+            logits_sem = _rowdot(q_p, k_sem) * self.scale  # (B, h, Np, k_eff)
+            del k_sem
         logits_sem = logits_sem.masked_fill(~sem_valid[:, None], float("-inf"))
 
         parts = []
@@ -1296,21 +1475,40 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
             parts.append((q_p @ k[:, :, :P].transpose(-1, -2)) * self.scale)
         if self.local_window > 0:
             if dyn_loc:
-                logits_loc, v_win = self._local_logits(q_p, k_p, v_p, grid, w_max)
+                logits_loc = self._local_logits(q_p, k_p, grid, w_max)
                 logits_loc = logits_loc.masked_fill(~local_keep[:, None], float("-inf"))
             else:
-                logits_loc, v_win = self._local_logits(q_p, k_p, v_p, grid, self.local_window)
+                logits_loc = self._local_logits(q_p, k_p, grid, self.local_window)
             parts.append(logits_loc)
         parts.append(logits_sem)
         sizes = [t.shape[-1] for t in parts]
         attn = _masked_softmax(torch.cat(parts, dim=-1), v.dtype)
+        del parts, logits_sem
         chunks = list(torch.split(attn, sizes, dim=-1))
 
         a_sem = chunks.pop()
-        out = _rowmix(a_sem, v_sem)
+        if B * h * Np * k_eff * d > 16_000_000 and h > 1:
+            out = v_p.new_empty((B, h, Np, d))
+            q_chunk_g = max(64, 4_000_000 // max(1, B * k_eff * d))
+            for s in range(0, Np, q_chunk_g):
+                e = min(s + q_chunk_g, Np)
+                g_idx_c = sem_idx[:, s:e].reshape(B, (e - s) * k_eff, 1).expand(B, (e - s) * k_eff, d)
+                for hi in range(h):
+                    v_h = torch.gather(v_p[:, hi], 1, g_idx_c).view(B, e - s, k_eff, d)
+                    out[:, hi, s:e] = _rowmix(a_sem[:, hi, s:e], v_h)
+                    del v_h
+                del g_idx_c
+        else:
+            v_p_flat = v_p.permute(0, 2, 1, 3).reshape(B, Np, h * d)
+            g_idx = sem_idx.reshape(B, Np * k_eff, 1).expand(B, Np * k_eff, h * d)
+            v_sem = torch.gather(v_p_flat, 1, g_idx).view(B, Np, k_eff, h, d).permute(0, 3, 1, 2, 4)
+            del v_p_flat, g_idx
+            out = _rowmix(a_sem, v_sem)
+            del v_sem
         if self.local_window > 0:
             a_loc = chunks.pop()
-            out = out + _rowmix(a_loc, v_win)
+            eff_w = w_max if dyn_loc else self.local_window
+            out = out + self._local_mix(a_loc, v_p, grid, eff_w)
         if P > 0:
             out = out + chunks.pop() @ v[:, :, :P]
 
@@ -1328,7 +1526,7 @@ class HierarchicalIndexerAttention(LightningIndexerAttention):
     def extra_repr(self) -> str:
         return (
             super().extra_repr()
-            + f", region_size={self.region_size}, topk_regions={self.topk_regions}"
+            + f", region_size={self.region_size}, topk_regions={self.topk_regions}, region_top_p={self.region_top_p}"
         )
 
 
