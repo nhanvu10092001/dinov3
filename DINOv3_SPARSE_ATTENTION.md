@@ -1,7 +1,7 @@
 # Custom Sparse Attention cho DINOv3 ViT-S/16
 
 > Tài liệu các phần cải tiến (improvement) attention đã thêm vào repo DINOv3 official
-> tại `/Users/si/Documents/Study/DINOv3` (fork từ `facebookresearch/dinov3`, base commit `6876159`).
+> (fork từ `facebookresearch/dinov3`, base commit `6876159`).
 > Mục tiêu: thay dense self-attention của ViT-S/16 bằng các biến thể sparse, port S³ từ DINOv1 và
 > thêm 2 phương pháp mới **không cần ma trận N×N**.
 
@@ -33,20 +33,20 @@ Dense attention: mỗi query nhìn **201 key**, chi phí `O(N²·d)`.
 
 | File | Loại | Nội dung |
 |---|---|---|
-| [sparse_attention.py](file:///Users/si/Documents/Study/DINOv3/dinov3/layers/sparse_attention.py) | **mới** | 4 class attention sparse + registry + helper |
-| [attention.py](file:///Users/si/Documents/Study/DINOv3/dinov3/layers/attention.py) | sửa | `forward`/`forward_list` nhận thêm `grid_size` (dense bỏ qua) |
-| [block.py](file:///Users/si/Documents/Study/DINOv3/dinov3/layers/block.py) | sửa | truyền `grid_size_list` (H, W patch grid) xuống attention |
-| [vision_transformer.py](file:///Users/si/Documents/Study/DINOv3/dinov3/models/vision_transformer.py) | sửa | tham số `attn_type`, `attn_kwargs`, `sparse_layers`; chọn `attn_class` theo từng block; truyền `(H, W)` vào block |
-| [models/\_\_init\_\_.py](file:///Users/si/Documents/Study/DINOv3/dinov3/models/__init__.py) | sửa | `build_model` đọc cấu hình sparse từ `cfg.student` |
-| [layers/\_\_init\_\_.py](file:///Users/si/Documents/Study/DINOv3/dinov3/layers/__init__.py) | sửa | export các class mới |
-| [ssl_default_config.yaml](file:///Users/si/Documents/Study/DINOv3/dinov3/configs/ssl_default_config.yaml) | sửa | key mới, mặc định `attn_type: dense` (hành vi gốc) |
-| [train.py](file:///Users/si/Documents/Study/DINOv3/dinov3/train/train.py) | sửa | lịch warm-up cho lightning indexer + log `indexer_kl` |
+| [sparse_attention.py](dinov3/layers/sparse_attention.py) | **mới** | 4 class attention sparse + registry + helper |
+| [attention.py](dinov3/layers/attention.py) | sửa | `forward`/`forward_list` nhận thêm `grid_size` (dense bỏ qua) |
+| [block.py](dinov3/layers/block.py) | sửa | truyền `grid_size_list` (H, W patch grid) xuống attention |
+| [vision_transformer.py](dinov3/models/vision_transformer.py) | sửa | tham số `attn_type`, `attn_kwargs`, `sparse_layers`; chọn `attn_class` theo từng block; truyền `(H, W)` vào block |
+| [models/\_\_init\_\_.py](dinov3/models/__init__.py) | sửa | `build_model` đọc cấu hình sparse từ `cfg.student` |
+| [layers/\_\_init\_\_.py](dinov3/layers/__init__.py) | sửa | export các class mới |
+| [ssl_default_config.yaml](dinov3/configs/ssl_default_config.yaml) | sửa | key mới, mặc định `attn_type: dense` (hành vi gốc) |
+| [train.py](dinov3/train/train.py) | sửa | lịch warm-up cho lightning indexer + log `indexer_kl` |
 | `configs/train/vits16_*.yaml` | **mới** | 4 config thí nghiệm (S³, Region Routing, Lightning Indexer, Hierarchical Indexer) |
-| [train_indexer_warmup.py](file:///Users/si/Documents/Study/DINOv3/train_indexer_warmup.py) | **mới** | Stage-1 Dense Warm-up cho Hierarchical / Lightning Indexer (2D RoPE + Dynamic Top-$p$) trên ImageNet-100 |
-| [train_sparse_distill.py](file:///Users/si/Documents/Study/DINOv3/train_sparse_distill.py) | **mới** | Stage-2 Dense-to-Sparse Feature & Attention Distillation (`L_feat` + `L_KL-indexer`) |
-| [eval_knn_voc.py](file:///Users/si/Documents/Study/DINOv3/eval_knn_voc.py) | **mới** | Đánh giá downstream ImageNet-100 $k$-NN & PASCAL VOC 2012 Unsupervised Segmentation |
-| [DATASETS.md](file:///Users/si/Documents/Study/DINOv3/DATASETS.md) | sửa | Bổ sung cấu hình dataset độ phân giải siêu cao **DIS5K** ($2\text{K} \to 6\text{K}+$) cho benchmark segmentation & inference latency |
-| [test_sparse_attention.py](file:///Users/si/Documents/Study/DINOv3/tests/test_sparse_attention.py) | **mới** | unit test (47+ passed) |
+| [train_indexer_warmup.py](train_indexer_warmup.py) | **mới** | Stage-1 Dense Warm-up cho Hierarchical / Lightning Indexer (2D RoPE + Dynamic Top-$p$) trên ImageNet-100 |
+| [train_sparse_distill.py](train_sparse_distill.py) | **mới** | Stage-2 Dense-to-Sparse Feature & Attention Distillation (`L_feat` + `L_KL-indexer`) |
+| [eval_knn_voc.py](eval_knn_voc.py) | **mới** | Đánh giá downstream ImageNet-100 $k$-NN & PASCAL VOC 2012 Unsupervised Segmentation |
+| [DATASETS.md](DATASETS.md) | sửa | Bổ sung cấu hình dataset độ phân giải siêu cao **DIS5K** ($2\text{K} \to 6\text{K}+$) cho benchmark segmentation & inference latency |
+| [test_sparse_attention.py](tests/test_sparse_attention.py) | **mới** | unit test (47+ passed) |
 
 ### Nguyên tắc thiết kế
 
@@ -162,7 +162,7 @@ Kết hợp ưu điểm của **2D Region Routing** và **Lightning Indexer** ho
 
 ## 5. Cấu hình
 
-Key mới trong `student` ([ssl_default_config.yaml](file:///Users/si/Documents/Study/DINOv3/dinov3/configs/ssl_default_config.yaml)):
+Key mới trong `student` ([ssl_default_config.yaml](dinov3/configs/ssl_default_config.yaml)):
 
 ```yaml
 student:
@@ -176,27 +176,27 @@ Block không nằm trong `sparse_layers` dùng `SelfAttention` dense. `num_prefi
 
 ### Config thí nghiệm (đều override trên `ssl_default_config.yaml`, ViT-S/16, `drop_path_rate=0.1`, crops 224/96)
 
-**S³** — [vits16_s3_sparse.yaml](file:///Users/si/Documents/Study/DINOv3/dinov3/configs/train/vits16_s3_sparse.yaml)
+**S³** — [vits16_s3_sparse.yaml](dinov3/configs/train/vits16_s3_sparse.yaml)
 ```yaml
 attn_type: s3
 attn_kwargs: {sparse_mode: sparse, k_local_window: 3, k_semantic: 16, cls_full_attn: true}
 ```
 
-**Method A** — [vits16_region_routing.yaml](file:///Users/si/Documents/Study/DINOv3/dinov3/configs/train/vits16_region_routing.yaml)
+**Method A** — [vits16_region_routing.yaml](dinov3/configs/train/vits16_region_routing.yaml)
 ```yaml
 attn_type: region_routing
 attn_kwargs: {region_size: 2, topk_regions: 4, local_window: 3, exclude_local_regions: true}
 sparse_layers: null   # vd [0..9] để giữ 2 block cuối dense
 ```
 
-**Method B** — [vits16_lightning_indexer.yaml](file:///Users/si/Documents/Study/DINOv3/dinov3/configs/train/vits16_lightning_indexer.yaml)
+**Method B** — [vits16_lightning_indexer.yaml](dinov3/configs/train/vits16_lightning_indexer.yaml)
 ```yaml
 attn_type: lightning_indexer
 attn_kwargs: {dynamic_top_p: 0.5, k_min: 1, local_window: 3, indexer_heads: 2, indexer_dim: 16, indexer_loss_weight: 1.0}
 indexer_warmup_iters: 5000
 ```
 
-**Method C** — [vits16_hierarchical_indexer.yaml](file:///Users/si/Documents/Study/DINOv3/dinov3/configs/train/vits16_hierarchical_indexer.yaml)
+**Method C** — [vits16_hierarchical_indexer.yaml](dinov3/configs/train/vits16_hierarchical_indexer.yaml)
 ```yaml
 attn_type: hierarchical_indexer
 attn_kwargs:
@@ -261,7 +261,7 @@ PYTHONPATH=${PWD} python -m dinov3.run.submit dinov3/train/train.py \
 ## 7. Kiểm thử
 
 ```bash
-cd /Users/si/Documents/Study/DINOv3
+# from the repository root
 python -m pytest tests/test_sparse_attention.py -q
 # 45 passed, 1 skipped
 ```
@@ -283,13 +283,13 @@ Các tính chất được kiểm chứng:
 
 | Dataset | Độ phân giải | Quy mô / Split | Vai trò trong Project |
 |---|---|---|---|
-| **ImageNet-100** (`clane9/imagenet-100`) | $224 \times 224$ (global) / $96 \times 96$ (local) | 126,689 train / 5,000 val (Parquet shards tại `data/imagenet100`) | Stage-1 Indexer Warm-up ([train_indexer_warmup.py](file:///Users/si/Documents/Study/DINOv3/train_indexer_warmup.py)), Stage-2 Dense-to-Sparse Distillation ([train_sparse_distill.py](file:///Users/si/Documents/Study/DINOv3/train_sparse_distill.py)), và Weighted $k$-NN Classification ($k=10, 20$). |
-| **PASCAL VOC 2012** | $224 \times 224$ | 1,449 val masks | Đánh giá Unsupervised Object Segmentation (`Best-Head mIoU`, `Mean-Head mIoU`, `Top-35% mIoU`, `CorLoc`) ở độ phân giải chuẩn ([eval_knn_voc.py](file:///Users/si/Documents/Study/DINOv3/eval_knn_voc.py)). |
-| **DIS5K** (*Dichotomous Image Segmentation — ECCV 2022*) | **$2\text{K} \to 6\text{K}+$** (scaling benchmark: $512^2 \to 10000^2$) | 5,470 ảnh (`DIS-TR`: 3,000 / `DIS-VD`: 470 val / `DIS-TE1..TE4`: 2,000 test) | **Dataset chính cho High-Resolution Segmentation & Inference Latency Benchmark** (chi tiết cài đặt tại [DATASETS.md](file:///Users/si/Documents/Study/DINOv3/DATASETS.md)). |
+| **ImageNet-100** (`clane9/imagenet-100`) | $224 \times 224$ (global) / $96 \times 96$ (local) | 126,689 train / 5,000 val (Parquet shards tại `data/imagenet100`) | Stage-1 Indexer Warm-up ([train_indexer_warmup.py](train_indexer_warmup.py)), Stage-2 Dense-to-Sparse Distillation ([train_sparse_distill.py](train_sparse_distill.py)), và Weighted $k$-NN Classification ($k=10, 20$). |
+| **PASCAL VOC 2012** | $224 \times 224$ | 1,449 val masks | Đánh giá Unsupervised Object Segmentation (`Best-Head mIoU`, `Mean-Head mIoU`, `Top-35% mIoU`, `CorLoc`) ở độ phân giải chuẩn ([eval_knn_voc.py](eval_knn_voc.py)). |
+| **DIS5K** (*Dichotomous Image Segmentation — ECCV 2022*) | **$2\text{K} \to 6\text{K}+$** (scaling benchmark: $512^2 \to 10000^2$) | 5,470 ảnh (`DIS-TR`: 3,000 / `DIS-VD`: 470 val / `DIS-TE1..TE4`: 2,000 test) | **Dataset chính cho High-Resolution Segmentation & Inference Latency Benchmark** (chi tiết cài đặt tại [DATASETS.md](DATASETS.md)). |
 
 ### 8.2 Tại sao chọn DIS5K làm Benchmark chủ lực cho Sparse DINOv3?
 1. **Bảo toàn cấu trúc vi mô ở độ phân giải cực cao ($2\text{K} \to 6\text{K}+$)**: Các đối tượng trong DIS5K có cấu trúc hình học mảnh và phức tạp (nan hoa xe đạp, giàn giáo, lưới sắt, cành cây, côn trùng) bị mất hoàn toàn khi downsample về $224 \times 224$. Chạy trực tiếp ở độ phân giải cao giúp nâng rõ rệt `mIoU` và Boundary $F_\beta^\omega$.
-2. **Tương thích 100% Zero-Shot Protocol**: Ground-truth là binary foreground mask (`0` / `255`), tái sử dụng trực tiếp pipeline `[CLS]`-attention segmentation từ [eval_knn_voc.py](file:///Users/si/Documents/Study/DINOv3/eval_knn_voc.py) mà không cần train thêm segmentation decoder phức tạp.
+2. **Tương thích 100% Zero-Shot Protocol**: Ground-truth là binary foreground mask (`0` / `255`), tái sử dụng trực tiếp pipeline `[CLS]`-attention segmentation từ [eval_knn_voc.py](eval_knn_voc.py) mà không cần train thêm segmentation decoder phức tạp.
 3. **Làm nổi bật tốc độ suy luận (Latency Speedup) & tiết kiệm VRAM**:
    - Trên dải độ phân giải từ $512^2 \to 1024^2 \to 2048^2 \to 4096^2 \to 6144^2 \to 8192^2 \to 10000^2$ ($N = 390,630$ tokens), Official Dense DINOv3 tăng chi phí bậc hai $\mathcal{O}(N^2)$ (~98.3 giây/layer tại $10000 \times 10000$ trên MPS), trong khi `RegionRoutingAttention` đạt speedup **14.1×** (~7.0 giây/layer) và `HierarchicalIndexerAttention` đạt speedup **3.4× – 7.0×**.
 

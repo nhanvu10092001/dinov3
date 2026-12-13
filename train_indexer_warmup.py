@@ -12,8 +12,8 @@ Follows the DeepSeek-V3.2 DSA Stage-1 protocol:
       3. Cosine similarity of [CLS] embeddings between dense DINOv3 and sparse mode
 
 Usage:
-    PYTHONPATH=/Users/si/Documents/Study/DINOv3 python train_indexer_warmup.py \
-        --data-dir /Users/si/Documents/Study/DINOv3/data/imagenet100/data \
+    PYTHONPATH=. python train_indexer_warmup.py \
+        --data-dir data/imagenet100/data \
         --steps 1000 --batch-size 32
 """
 
@@ -237,8 +237,8 @@ def evaluate_indexer(
 
 def main():
     parser = argparse.ArgumentParser(description="Stage-1 Indexer Dense Warm-up on ImageNet-100")
-    parser.add_argument("--data-dir", type=str, default="/Users/si/Documents/Study/DINOv3/data/imagenet100/data")
-    parser.add_argument("--output-dir", type=str, default="/Users/si/Documents/Study/DINOv3/checkpoints")
+    parser.add_argument("--data-dir", type=str, default="data/imagenet100/data")
+    parser.add_argument("--output-dir", type=str, default="checkpoints")
     parser.add_argument("--attn-type", type=str, default="hierarchical_indexer", choices=["hierarchical_indexer", "lightning_indexer"])
     parser.add_argument("--region-size", type=int, default=2)
     parser.add_argument("--topk-regions", type=int, default=None)

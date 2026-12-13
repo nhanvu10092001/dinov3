@@ -102,13 +102,13 @@ def evaluate_stage2(
 
 def main():
     parser = argparse.ArgumentParser(description="Stage-2 Dense-to-Sparse Distillation on ImageNet-100")
-    parser.add_argument("--data-dir", type=str, default="/Users/si/Documents/Study/DINOv3/data/imagenet100/data")
+    parser.add_argument("--data-dir", type=str, default="data/imagenet100/data")
     parser.add_argument(
         "--warmup-ckpt",
         type=str,
-        default="/Users/si/Documents/Study/DINOv3/checkpoints/dinov3_vits16_hierarchical_indexer_rope16_warmup.pth",
+        default="checkpoints/dinov3_vits16_hierarchical_indexer_rope16_warmup.pth",
     )
-    parser.add_argument("--output-dir", type=str, default="/Users/si/Documents/Study/DINOv3/checkpoints")
+    parser.add_argument("--output-dir", type=str, default="checkpoints")
     parser.add_argument("--region-size", type=int, default=2)
     parser.add_argument("--topk-regions", type=int, default=None)
     parser.add_argument("--region-top-p", type=float, default=0.5)

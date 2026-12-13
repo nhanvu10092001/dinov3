@@ -34,7 +34,7 @@ Expected directory structure:
 
 #### Evaluation Protocol on DIS5K
 1. **Zero-Shot Unsupervised `[CLS]`-Attention Segmentation**:
-   - Directly compatible with the binary mask protocol in [eval_knn_voc.py](file:///Users/si/Documents/Study/DINOv3/eval_knn_voc.py) (`Best-Head mIoU @ 60% mass`, `Mean-Head mIoU`, `Top-35% Sparsity mIoU`, and `CorLoc @ IoU >= 0.50`, plus Boundary F-measure $F_\beta^\omega$).
+   - Directly compatible with the binary mask protocol in [eval_knn_voc.py](eval_knn_voc.py) (`Best-Head mIoU @ 60% mass`, `Mean-Head mIoU`, `Top-35% Sparsity mIoU`, and `CorLoc @ IoU >= 0.50`, plus Boundary F-measure $F_\beta^\omega$).
 2. **Multi-Resolution Inference Latency & VRAM Scaling**:
    - Evaluate Official Dense DINOv3 (`SelfAttention`) vs. Sparse DINOv3 (`RegionRoutingAttention` and `HierarchicalIndexerAttention` with `dynamic_top_p=0.5`) across escalating resolutions: $512^2$, $1024^2$, $2048^2$, $4096^2$ ($N=65,541$ tokens), $6144^2$ ($N=147,461$), $8192^2$ ($N=262,149$), and $10000^2$ ($N=390,630$).
 
@@ -42,8 +42,8 @@ Expected directory structure:
 
 ### Pre-Training / Distillation & Low-Resolution Benchmarks
 
-- **ImageNet-100 (`clane9/imagenet-100`)**: Hosted locally in [data/imagenet100](file:///Users/si/Documents/Study/DINOv3/data/imagenet100/README.md) as Parquet shards (`126,689` train / `5,000` validation images). Used for Stage-1 Indexer Warm-up ([train_indexer_warmup.py](file:///Users/si/Documents/Study/DINOv3/train_indexer_warmup.py)), Stage-2 Dense-to-Sparse Distillation ([train_sparse_distill.py](file:///Users/si/Documents/Study/DINOv3/train_sparse_distill.py)), and Weighted $k$-NN Classification ($k \in \{10, 20\}$, $T=0.07$ in [eval_knn_voc.py](file:///Users/si/Documents/Study/DINOv3/eval_knn_voc.py)).
-- **PASCAL VOC 2012 (`val`, 1,449 masks)**: Standard $224 \times 224$ unsupervised object segmentation baseline in [eval_knn_voc.py](file:///Users/si/Documents/Study/DINOv3/eval_knn_voc.py).
+- **ImageNet-100 (`clane9/imagenet-100`)**: Hosted locally in [data/imagenet100](data/imagenet100/README.md) as Parquet shards (`126,689` train / `5,000` validation images). Used for Stage-1 Indexer Warm-up ([train_indexer_warmup.py](train_indexer_warmup.py)), Stage-2 Dense-to-Sparse Distillation ([train_sparse_distill.py](train_sparse_distill.py)), and Weighted $k$-NN Classification ($k \in \{10, 20\}$, $T=0.07$ in [eval_knn_voc.py](eval_knn_voc.py)).
+- **PASCAL VOC 2012 (`val`, 1,449 masks)**: Standard $224 \times 224$ unsupervised object segmentation baseline in [eval_knn_voc.py](eval_knn_voc.py).
 
 ---
 

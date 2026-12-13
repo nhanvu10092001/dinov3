@@ -264,22 +264,22 @@ def knn_classifier(
 
 def main():
     parser = argparse.ArgumentParser(description="Evaluate k-NN (ImageNet-100) and mIoU (VOC 2012) for Sparse DINOv3")
-    parser.add_argument("--imagenet-dir", type=str, default="/Users/si/Documents/Study/DINOv3/data/imagenet100/data")
-    parser.add_argument("--voc-parquet", type=str, default="/Users/si/Documents/Study/xla/DINOv1/data/voc2012/val.parquet")
+    parser.add_argument("--imagenet-dir", type=str, default="data/imagenet100/data")
+    parser.add_argument("--voc-parquet", type=str, default="data/voc2012/val.parquet")
     parser.add_argument(
         "--stage1-ckpt",
         type=str,
-        default="/Users/si/Documents/Study/DINOv3/checkpoints/dinov3_vits16_hierarchical_indexer_rope16_warmup.pth",
+        default="checkpoints/dinov3_vits16_hierarchical_indexer_rope16_warmup.pth",
     )
     parser.add_argument(
         "--stage2-ckpt",
         type=str,
-        default="/Users/si/Documents/Study/DINOv3/checkpoints/dinov3_vits16_hierarchical_indexer_stage2_topp50.pth",
+        default="checkpoints/dinov3_vits16_hierarchical_indexer_stage2_topp50.pth",
     )
     parser.add_argument("--train-per-class", type=int, default=30, help="Train images per class for k-NN memory bank (30 -> 3,000 train images)")
     parser.add_argument("--val-per-class", type=int, default=15, help="Val images per class for k-NN evaluation (15 -> 1,500 val images, 0 -> all 5,000)")
     parser.add_argument("--batch-size", type=int, default=64)
-    parser.add_argument("--output-json", type=str, default="/Users/si/Documents/Study/DINOv3/checkpoints/eval_knn_voc_results.json")
+    parser.add_argument("--output-json", type=str, default="checkpoints/eval_knn_voc_results.json")
     args = parser.parse_args()
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")

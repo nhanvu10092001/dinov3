@@ -1,3 +1,42 @@
+# Sparse DINOv3: Sub-quadratic Attention for ViT-S/16
+
+> **This is a research fork of [facebookresearch/dinov3](https://github.com/facebookresearch/dinov3)** (base commit `6876159`).
+> It replaces the dense self-attention of DINOv3 ViT-S/16 with sparse variants that avoid the N×N attention matrix, so the backbone scales to very high-resolution images.
+> The original DINOv3 README follows [below](#dinov3-), unchanged. All DINOv3 code, weights and documentation remain under the [DINOv3 License](LICENSE.md).
+
+### What this fork adds
+
+| Method | `attn_type` | Keys per patch query | Needs N×N? |
+|---|---|---|---|
+| S³ Spatial-Semantic (ported from my [DINOv1 work](https://github.com/nhanvu10092001/DINOv1)) | `s3` | prefix ∪ local 3×3 ∪ top-K semantic | yes (selection only) |
+| **A. Region Routing** (BiFormer-style) | `region_routing` | prefix ∪ local 3×3 ∪ tokens of top-k regions | **no** |
+| **B. Lightning Indexer** (DeepSeek-V3.2 DSA-style) | `lightning_indexer` | prefix ∪ local 3×3 ∪ top-k from a learned 2×16-dim indexer | **no** |
+| **C. Hierarchical Indexer** + 2D RoPE + 2-level Dynamic Top-*p* | `hierarchical_indexer` | coarse region routing → fine indexer on the candidate pool | **no** (`O(R² + N·M)`) |
+
+- **Drop-in replacement.** Every variant subclasses DINOv3's `SelfAttention`, so official dense checkpoints load straight into the sparse model. `attn_type: dense` reproduces the original behaviour exactly.
+- **Indexer training without touching the main loss.** The KL auxiliary loss is injected through an identity autograd function, so it stays compatible with `torch.compile`, FSDP and activation checkpointing.
+- **Two-stage recipe.** Stage 1 is a dense warm-up of the indexer on ImageNet-100 ([`train_indexer_warmup.py`](train_indexer_warmup.py)). Stage 2 is dense-to-sparse feature and attention distillation ([`train_sparse_distill.py`](train_sparse_distill.py)).
+
+### Results (ViT-S/16)
+
+| Setting | Result |
+|---|---|
+| Keys per query @224px | **~23 instead of 201** (Dynamic Top-*p* = 0.5, mean *k* ≈ 8.9) |
+| PASCAL VOC 2012 unsupervised segmentation (Top-35% mIoU), Stage-2 Hierarchical Indexer | **39.28%** vs 39.47% for official dense DINOv3 |
+| ImageNet-100 *k*-NN (*k* = 20), Stage-2 Hierarchical Indexer | **80.80%** Top-1 / **95.87%** Top-5 |
+| Stage-1 indexer warm-up (with 2D RoPE): top-k recall vs dense attention | 0.09 → **0.62** (KL 3.05 → 0.45) |
+| Per-layer latency at 10000×10000 (N ≈ 390k tokens, Apple MPS) | dense ~98.3 s → Region Routing ~7.0 s (**14.1×**); Hierarchical Indexer **3.4–7.0×** |
+
+Unit tests: `python -m pytest tests/test_sparse_attention.py -q` (45 passed, 1 skipped). They check shapes, equivalence to dense when the key set covers every token, gradient flow, and that dense checkpoints load.
+
+**Read more:**
+- [`DINOv3_SPARSE_ATTENTION.md`](DINOv3_SPARSE_ATTENTION.md): full design notes (in Vietnamese), configs and usage.
+- [`DATASETS.md`](DATASETS.md): the DIS5K high-resolution benchmark setup (2K→6K+).
+- Configs: [`dinov3/configs/train/vits16_*.yaml`](dinov3/configs/train/).
+- Core code: [`dinov3/layers/sparse_attention.py`](dinov3/layers/sparse_attention.py).
+
+---
+
 :new: [2026-06-12] :fire: Metadata-guided training code and reference recipes (FMoW satellite imagery, HPA-WholeHR fluorescence imagery) are now released on the [`FINO`](https://github.com/facebookresearch/dinov3/tree/FINO) branch, accompanying [*Who Needs Labels? Adapting Vision Foundation Models With the Metadata You Already Have*](https://arxiv.org/abs/2606.05107) (Gardès et al., 2026).
 
 [2026-03-10] The [Canopy Height Maps v2 (CHMv2) model](https://arxiv.org/abs/2603.06382) and inference code are now available (more details on downloading the model weights and using the code [here](#canopy-height-maps-v2-chmv2)). The model weights are also available in [Hugging Face Hub](https://huggingface.co/facebook/dinov3-vitl16-chmv2-dpt-head) and [supported](https://github.com/huggingface/transformers/blob/main/docs/source/en/model_doc/chmv2.md) by the Hugging Face [Transformers](https://huggingface.co/docs/transformers/index) library. Building on our original high-resolution canopy height maps released in 2024, CHMv2 delivers substantial improvements in accuracy, detail, and global consistency by leveraging DINOv3.
